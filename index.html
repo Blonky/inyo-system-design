@@ -7,10 +7,24 @@
 <title>Inyo Agent Platform — System Design</title>
 <style>
 *,*::before,*::after{box-sizing:border-box}
-img,svg{max-width:none}
-#themetoggle{position:fixed;top:14px;right:14px;z-index:99;font:600 12px/1 "Avenir Next",sans-serif;letter-spacing:.08em;text-transform:uppercase;padding:8px 12px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--ink-2);cursor:pointer}
+img{max-width:100%}
+/* the diagram is a pan/zoom canvas here, not a shrink-to-fit image */
+.diagram{max-height:80vh; overflow:auto; position:relative}
+.diagram pre.mermaid{min-width:0; overflow:visible}
+.diagram svg{max-width:none !important}
+.zoombar{display:flex; align-items:center; gap:6px; position:sticky; left:0; top:0; z-index:5;
+  padding-bottom:10px; margin-bottom:2px; background:var(--card)}
+.zoombar button{font:600 12px/1 "Avenir Next","Helvetica Neue",Helvetica,Arial,sans-serif; letter-spacing:.06em;
+  padding:7px 11px; border-radius:6px; border:1px solid var(--line); background:var(--paper); color:var(--ink-2); cursor:pointer}
+.zoombar button:hover{border-color:var(--accent); color:var(--accent)}
+.zoombar .zlevel{font:600 12px/1 ui-monospace,"SF Mono",Menlo,monospace; color:var(--ink-2); min-width:52px; text-align:center;
+  font-variant-numeric:tabular-nums}
+.zoombar .zhint{font:400 12px/1.4 "Avenir Next",sans-serif; color:var(--ink-2); margin-left:6px}
+@media (max-width:700px){.zoombar .zhint{display:none}}
+#themetoggle{position:fixed;top:14px;right:14px;z-index:99;font:600 12px/1 "Avenir Next",sans-serif;letter-spacing:.08em;
+  text-transform:uppercase;padding:8px 12px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--ink-2);cursor:pointer}
 #themetoggle:hover{border-color:var(--accent);color:var(--accent)}
-@media print{#themetoggle{display:none}}
+@media print{#themetoggle,.zoombar{display:none}}
 </style>
 </head>
 <body>
@@ -143,7 +157,6 @@ a{color:var(--accent)}
 
 <div class="diagram">
 <pre class="mermaid">
-%%{init: {"flowchart": {"useMaxWidth": false}}}%%
 flowchart TB
   subgraph SURF["surfaces — one voice spec loaded identically"]
     SMS["SMS/iMessage chat via Linq<br/>system of record for narrative"]
@@ -4240,26 +4253,130 @@ globalThis["mermaid"] = globalThis.__esbuild_esm_mermaid_nm["mermaid"].default;
 </script>
 <script>
 (function(){
+  var pre = document.querySelector("pre.mermaid");
+  var diagram = document.querySelector(".diagram");
+  if(!pre || !diagram) return;
+
+  // --- capture the diagram source ONCE, preserving <br/> ---------------------
+  // The browser parses <br/> inside <pre> into real DOM nodes, so textContent
+  // silently drops them and labels concatenate ("Linq" + "system" -> "Linqsystem").
+  // Swap each <br> back to its literal text before reading.
+  var clone = pre.cloneNode(true);
+  Array.prototype.forEach.call(clone.querySelectorAll("br"), function(b){
+    b.parentNode.replaceChild(document.createTextNode("<br/>"), b);
+  });
+  var DEF = clone.textContent;
+
+  var natW = 0, natH = 0, zoom = 1, fitZoom = 1, seq = 0, svgEl = null;
+
+  function tok(n){ return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
   function themeNow(){
-    var a=document.documentElement.getAttribute("data-theme");
+    var a = document.documentElement.getAttribute("data-theme");
     if(a) return a;
     return (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light";
   }
-  function render(){
-    var pre=document.querySelector("pre.mermaid");
-    if(!pre) return;
-    if(!pre.dataset.src) pre.dataset.src=pre.textContent;
-    pre.removeAttribute("data-processed");
-    pre.innerHTML=pre.dataset.src;
-    mermaid.initialize({startOnLoad:false, theme:"base", securityLevel:"loose", flowchart:{htmlLabels:true, useMaxWidth:false}});
-    mermaid.run({nodes:[pre]});
+
+  // Drive mermaid's own palette from the page tokens, so edge-label backplates
+  // and cluster fills follow the theme instead of shipping mermaid's defaults.
+  function mermaidVars(){
+    return {
+      background: tok("--card"),
+      primaryColor: tok("--mono-bg"),
+      primaryTextColor: tok("--ink"),
+      primaryBorderColor: tok("--ink-2"),
+      secondaryColor: tok("--mono-bg"),
+      tertiaryColor: tok("--card"),
+      lineColor: tok("--ink-2"),
+      textColor: tok("--ink"),
+      edgeLabelBackground: tok("--card"),
+      clusterBkg: "transparent",
+      clusterBorder: tok("--ink-2"),
+      titleColor: tok("--ink"),
+      fontFamily: '"Avenir Next","Helvetica Neue",Helvetica,Arial,sans-serif',
+      fontSize: "15px"
+    };
   }
-  var btn=document.getElementById("themetoggle");
-  if(btn) btn.addEventListener("click", function(){
-    document.documentElement.setAttribute("data-theme", themeNow()==="dark"?"light":"dark");
+
+  function applyZoom(){
+    if(!svgEl || !natW) return;
+    svgEl.setAttribute("width", Math.round(natW * zoom));
+    svgEl.setAttribute("height", Math.round(natH * zoom));
+    svgEl.style.maxWidth = "none";
+    var lbl = document.getElementById("zlevel");
+    if(lbl) lbl.textContent = Math.round(zoom * 100) + "%";
+  }
+  function computeFit(){
+    var avail = diagram.clientWidth - 4;
+    if(!natW || avail <= 40) return 0;   // container not laid out yet
+    fitZoom = Math.min(1, avail / natW);
+    return fitZoom;
+  }
+  // Layout can lag the render promise; keep trying until the container has a real width,
+  // otherwise fit collapses to the clamp floor and the diagram renders unreadably small.
+  function fitWhenReady(tries){
+    var z = computeFit();
+    if(z){ setZoom(z); return; }
+    if(tries > 0) setTimeout(function(){ fitWhenReady(tries - 1); }, 120);
+  }
+  function setZoom(z){ zoom = Math.min(3, Math.max(0.1, z)); applyZoom(); }
+
+  function render(){
+    mermaid.initialize({
+      startOnLoad: false, theme: "base", securityLevel: "loose",
+      flowchart: { htmlLabels: true, useMaxWidth: false, curve: "basis" },
+      themeVariables: mermaidVars()
+    });
+    mermaid.render("inyoDiagram" + (++seq), DEF).then(function(res){
+      pre.innerHTML = res.svg;
+      svgEl = pre.querySelector("svg");
+      if(!svgEl) return;
+      var vb = (svgEl.getAttribute("viewBox") || "").split(/[\s,]+/);
+      natW = parseFloat(vb[2]) || svgEl.getBoundingClientRect().width;
+      natH = parseFloat(vb[3]) || svgEl.getBoundingClientRect().height;
+      fitWhenReady(25);               // default view = the whole diagram
+      if(res.bindFunctions) res.bindFunctions(pre);
+    });
+  }
+
+  // --- controls -------------------------------------------------------------
+  var bar = document.createElement("div");
+  bar.className = "zoombar";
+  bar.innerHTML =
+    '<button type="button" id="zout" aria-label="Zoom out">&minus;</button>' +
+    '<span class="zlevel" id="zlevel">100%</span>' +
+    '<button type="button" id="zin" aria-label="Zoom in">+</button>' +
+    '<button type="button" id="zfit">Fit</button>' +
+    '<button type="button" id="zfull">100%</button>' +
+    '<span class="zhint">scroll to pan &middot; \u2318/Ctrl + scroll to zoom</span>';
+  diagram.insertBefore(bar, diagram.firstChild);
+
+  bar.querySelector("#zout").addEventListener("click", function(){ setZoom(zoom / 1.25); });
+  bar.querySelector("#zin").addEventListener("click", function(){ setZoom(zoom * 1.25); });
+  bar.querySelector("#zfit").addEventListener("click", function(){ fitWhenReady(1); });
+  bar.querySelector("#zfull").addEventListener("click", function(){ setZoom(1); });
+
+  diagram.addEventListener("wheel", function(e){
+    if(!(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault();
+    setZoom(zoom * (e.deltaY < 0 ? 1.1 : 1/1.1));
+  }, {passive:false});
+
+  var toggle = document.getElementById("themetoggle");
+  if(toggle) toggle.addEventListener("click", function(){
+    document.documentElement.setAttribute("data-theme", themeNow() === "dark" ? "light" : "dark");
+    var keep = zoom;
     render();
+    setTimeout(function(){ setZoom(keep); }, 60);
   });
-  if(document.readyState==="loading") document.addEventListener("DOMContentLoaded", render); else render();
+
+  var rt;
+  window.addEventListener("resize", function(){
+    clearTimeout(rt);
+    rt = setTimeout(function(){ if(Math.abs(zoom - fitZoom) < 0.001) fitWhenReady(3); }, 150);
+  });
+
+  if(document.readyState === "loading") document.addEventListener("DOMContentLoaded", render);
+  else render();
 })();
 </script>
 </body>
