@@ -329,33 +329,64 @@ flowchart TB
 <section>
 <div class="col">
   <h2><span class="num">08</span> what breaks first</h2>
+  <p>The channel is the binding constraint, and nothing else is close. Every layer above it has three or four orders of magnitude of headroom.</p>
   <ul class="plain">
-    <li><strong>The line pool caps onboarding.</strong> At roughly 50 new conversations per line per day, lines scale linearly with the new-user rate, so 1,000 signups a day needs about 20 warm lines. Provisioning, warming and health become an ops runbook. Sends without <code>from</code> make the pool elastic without code changes.</li>
-    <li><strong>Serverless crons are the first infrastructure swap.</strong> Claim-based crons on Vercel are right at current scale. Past roughly 10,000 users, which is an estimate and not a measured ceiling, the dream, proactive and matcher jobs outgrow their tick windows and move to a durable job runner with step-level retry and replay. The claim-pattern worklists are already shaped for that move, so it is a runtime swap rather than a redesign.</li>
-    <li><strong>Per-conversation locks should hold well past current scale,</strong> with the estimated break point somewhere around 100,000 conversations, untested. Beyond that, lock contention and webhook fan-in move to a queue per conversation, which stays contained because the conversation lock is already the single serialization point. How the webhook is acknowledged is the other half of this, and it is unsettled rather than scale-triggered, so it sits in the open decisions below.</li>
+    <li><strong>Lines are the scaling unit.</strong> Linq documents about 7,000 messages a day per line, which at roughly 20 messages per active user-day is about 350 active users on one line. Line sizing has two axes: the 50-new-conversations-per-line-per-day budget caps onboarding, so 1,000 signups a day needs about 20 warm lines, and the daily volume budget caps how many actives those lines can carry. Compute is nowhere near either number. Vercel autoscales to 30,000 concurrent executions and a single Postgres node does on the order of 10,000 single-row inserts a second. Provisioning, warming and health become an ops runbook, and sends without <code>from</code> make the pool elastic without code changes.</li>
+    <li><strong>Every other load-balancing job belongs to a platform that already solved it.</strong> Vercel balances inbound webhooks, Linq balances outbound lines and fails over off flagged ones, the Supabase Data API sidesteps app-side connection pools entirely so serverless fan-out cannot exhaust a pool the app never holds, <code>FOR UPDATE SKIP LOCKED</code> claim queues are work-stealing across however many workers happen to exist, and LLM traffic is the provider's problem with the Batch API carrying anything nobody waits on. The per-conversation lock is the one deliberate serialization point in the system, and ordering inside a conversation is the only hard scheduling guarantee the application owns. The brevity of that list is the point.</li>
+    <li><strong>The bill is the model bill.</strong> A turn costs about $0.008 on a mixed stack, meaning a small classifier, a mid-tier reply and a small extraction, at 2026-08 prices. At every tier the LLM spend dominates infrastructure by an order of magnitude, so efficiency work means token discipline, batching and caching rather than infrastructure micro-optimization. The reply call's 17KB voice-spec prefix is the one thing worth caching, at the provider's 90 percent cached-input discount. The classifier and extraction prompts sit under the per-model caching minimums and never cache at all.</li>
+    <li><strong>Batch fan-out is the only place the platform pushes back.</strong> Vercel's real ceiling is a burst limit of 1,000 concurrent executions per 10 seconds per region, and scaling past it takes minutes. Chat traffic is human-paced and can never reach that. A nightly per-user fan-out reaches it easily, which is why batch jobs run bounded concurrency inside one long function instead of one function per user. The 800-second max duration makes that comfortable, and time spent waiting on a model inside it costs almost nothing.</li>
     <li><strong>Model tiering is configuration.</strong> Splitting classifier, reply and judge lets each seat move to a cheaper or stronger model on its own. The dream job is specified for the Batch API, since nobody waits on it, which keeps consolidation off the interactive price list by design. No batch job runs yet.</li>
     <li><strong>Observability is a launch requirement.</strong> Per-turn correlation ids across webhook, classifier, reply and sends; LLM latency and cost per turn; delivery-failure rates per line; the weekly guardrail report. A conversation you cannot replay is a bug you cannot fix.</li>
+  </ul>
+
+  <h3>Three tiers, and what each one leaves alone</h3>
+  <ul class="rungs">
+    <li><span class="rlabel">T1 &middot; launch, up to about 1,000 users</span> Everything as designed today and nothing extra. Turn processing inside the request, claim-based crons, one Postgres, founder-triggered matcher. No queues, no cache tier, no replicas, no learned ranker, no iOS extension.</li>
+    <li><span class="rlabel">T2 &middot; growth, around 10,000 users</span> The two prepared swaps fire, each on its own named trigger. Acknowledge the webhook fast and process the turn on a queued worker, once redelivery duplicates are observed or ack p99 stays above one second for a week. Move the crons to a durable job runner with step-level retry and replay, once any cron's watermark alarm fires twice in a month. The claim-pattern worklists are already shaped for that move, so it is a runtime swap rather than a redesign. Nothing else changes, and the matcher gets a schedule.</li>
+    <li><span class="rlabel">T3 &middot; scale, around 100,000 users</span> A queue per conversation for lock contention and webhook fan-in, which stays contained because the conversation lock is already the single serialization point. Partitioning driven by table size against server RAM, which is the real trigger, rather than by row count, for which Postgres names no threshold. A read replica for admin and analytics reads only.</li>
+    <li><span class="rlabel">Past T3</span> Deliberately unplanned. The discipline is to design for the next 10x and expect to rewrite before 100x, which is Jeff Dean's rule of thumb by way of Fowler on sacrificial architecture. Every number above is arithmetic rather than measurement, and gets re-derived from live metrics before anyone acts on it.</li>
   </ul>
 </div>
 </section>
 
 <section>
 <div class="col">
-  <h2><span class="num">09</span> what the design protects against</h2>
+  <h2><span class="num">09</span> what we refuse to build yet</h2>
+  <p>Every system below has a number attached that unlocks it, so deferring is a decision with a condition on it rather than an omission. YAGNI came out of the C3 project as a working rule, and monolith-first makes the same argument about architecture: a system built before it is needed gets paid for twice, once to build it and again to work around it while it sits there being wrong.</p>
+  <ul class="plain">
+    <li><strong>A learned ranker or bandit over the unit draw.</strong> <span class="flag">Unlock:</span> 10,000 logged offers on a stable gate version, plus a held-out replay win. Uniform draw with honest logging is the product decision until then. Avoids a policy fitted to noise that nothing can falsify.</li>
+    <li><strong>Rung C, our own Messages extension.</strong> <span class="flag">Unlock:</span> Linq answers no on a custom Experience, rungs A and B miss the completion target across at least 200 sessions, and the TestFlight hardware experiment passes. Avoids an iOS build and review pipeline for a surface two cheaper rungs may already cover.</li>
+    <li><strong>Queue-per-conversation ingestion.</strong> <span class="flag">Unlock:</span> webhook redelivery duplicates observed, or ack p99 above one second sustained for a week. That trigger firing is also what settles the synchronous-versus-queued contradiction in the open decisions below.</li>
+    <li><strong>A durable job runner.</strong> <span class="flag">Unlock:</span> any cron's watermark alarm fires twice in a month. Claim-based crons until then, and the worklists are already shaped for the swap.</li>
+    <li><strong>pgvector semantic retrieval.</strong> <span class="flag">Unlock:</span> a measured retrieval-miss rate above threshold against keyword, recency and captures. Every embedding row is one more place a deletion has to reach, so the liability waits until the recall gap is real.</li>
+    <li><strong>The raw-chunk recall union.</strong> <span class="flag">Unlock:</span> the <code>messages.sensitivity</code> column and the leak eval both exist. High value, and the guard ships first.</li>
+    <li><strong>Redis, or any cache tier.</strong> <span class="flag">Permanent:</span> no cache before a measured hot read. <span class="flag">Unlock:</span> Postgres p95 on a named hot read over budget. At current traffic Postgres is the cache, and every cache added is a new class of invalidation bug. The only two caches in the design are the L1 rolling summary, which is a product feature, and the provider's prompt-prefix cache, which is free.</li>
+    <li><strong>Read replicas and multi-region.</strong> <span class="flag">Unlock:</span> admin or analytics reads measurably degrading the hot path, or a data-residency requirement. Not before T3.</li>
+    <li><strong>Stable-matching automation.</strong> <span class="flag">Unlock:</span> founder review saturates, meaning one run's queue runs past an hour. The scorer plus human review is the launch matcher, and the Gale-Shapley pass is designed and waiting.</li>
+    <li><strong>A service split.</strong> <span class="flag">Permanent:</span> services solve organizational scaling, not technical scaling. The trigger is organizational, several teams shipping against each other, and never load. At this team size a split is pure overhead.</li>
+    <li><strong>Per-class decay tuning.</strong> <span class="flag">Unlock:</span> enough logged outcomes for the dream job to fit the parameter that matters. The exponent moves time-to-threshold 2.8x where initial stability moves it 20x, so tuning the exponent first is motion rather than progress.</li>
+  </ul>
+</div>
+</section>
+
+<section>
+<div class="col">
+  <h2><span class="num">10</span> what the design protects against</h2>
   <ul class="plain">
     <li><strong>Split-brain writes.</strong> If any surface writes long-term memory directly, facts fork and no reply can be explained afterwards. One write path, to be enforced at the database-role level. The GRANT migration is a launch requirement, and today this is application convention.</li>
     <li><strong>A send after someone asks to stop.</strong> The per-bubble consent check works. The sends that escape it come from the machinery around the bubble, the retries and the queued card updates, which is why the check belongs at every transmit boundary. Revocation itself is matched in deterministic code before any model runs, and a classifier output may only add a veto and never authorize a send.</li>
     <li><strong>Decisions that never finish.</strong> A worker that dies after the draw leaves an offer with a logged probability and no outcome, which quietly poisons every later replay of that log. Every decision reaches a terminal status of shown, stripped or <code>infra_failed</code>, and a recovery sweep closes the ones nobody closed.</li>
     <li><strong>Silent overnight failure.</strong> Nobody waits on a nightly cron, so its death stays invisible while memory quality rots. Watermarks, missed-run alerts and degraded reads exist for exactly this.</li>
     <li><strong>The completeness loop.</strong> Match quality is bounded by profile completeness, asking is the only lever, and asking is also the fastest way to get muted. Instrumented weekly: fields missing per user, ask-to-answer rate, mute and opt-out rate. Rewards count answered questions and never conversation length.</li>
+    <li><strong>Degradation nobody agreed to.</strong> Five SLOs at launch: webhook ack under one second at p99, reply under 8 seconds at p50 and under 15 at p95, the dream job finished by 6am New York on 99 percent of nights, the weekly replay and guardrail report generated every week, and proactive sends inside the quiet-hours window 100 percent of the time. The last one is a compliance SLO and carries no error budget. A burned budget freezes feature work on that path, which is the difference between an SLO and a dashboard.</li>
   </ul>
 </div>
 </section>
 
 <section>
 <div class="col">
-  <h2><span class="num">10</span> what the evidence says</h2>
-  <p>Four parts of this design were simulated and four were read back against the primary literature. What follows tests the design's logic and arithmetic. It is not a test of the production code, and none of it was measured on live users.</p>
+  <h2><span class="num">11</span> what the evidence says</h2>
+  <p>Four parts of this design were simulated and four were read back against the primary literature. What follows tests the design's logic and arithmetic. It is not a test of the production code, and none of it was measured on live users. The loop is the same everywhere on this page: research each claim against a primary source, simulate the arithmetic from a fixed seed, try to refute the result before adopting it, and build only what a live path actually exercises.</p>
 
   <h3>Four seeded simulations</h3>
   <ul class="plain">
@@ -379,7 +410,7 @@ flowchart TB
 
 <section>
 <div class="col">
-  <h2><span class="num">11</span> open decisions and build items</h2>
+  <h2><span class="num">12</span> open decisions and build items</h2>
   <p>What a pre-launch review and the audit above leave open. Six questions need an answer before the work around them can land.</p>
 
   <h3>Decisions</h3>
@@ -430,7 +461,7 @@ var INFO = {
       "Subscribe `message.delivered/read/failed` and `phone_number.status_updated`; the `linq_delivery_events` inbox (0055) already stores callbacks",
       "Add a per-line throughput ledger. No `health_status` read exists outside `features/admin/linq-admin.ts`"
     ],
-    fail: "Line reputation gives out before the code does. A burst of new conversations flips a line to AT_RISK and sends degrade quietly, and failover depends on the no-`from` send. Under load the per-pair cap starts rejecting bubbles mid-reply, though the reactive lane cannot reach that load on its own: the debounce plus one model call holds it near 11 turns a minute."
+    fail: "Line reputation gives out before the code does. A burst of new conversations flips a line to AT_RISK and sends degrade quietly, and failover depends on the no-`from` send. The scaling unit is a line rather than a server: Linq documents a recommended volume of 7,000 messages a day per line, which at roughly 20 messages per active user-day is about 350 active users on one line, three to four orders of magnitude below what the compute or the database would notice. Pool sizing therefore has two axes, where the 50 new conversations per line per 24 hours budget caps onboarding and the 7,000 a day volume caps actives. Under load the per-pair cap of 30 messages per 60 seconds starts rejecting bubbles mid-reply, answering with a 429 and a `Retry-After` header the send path honors before it falls back to bounded exponential backoff. The reactive lane cannot reach that load on its own, since the debounce plus one model call holds it near 11 turns a minute."
   },
   TP: {
     t: "Deterministic guards",
@@ -467,7 +498,7 @@ var INFO = {
       "Index `(user_id, unit_ref, created_at desc)` serves turn-time fatigue, so no separate cooldown store is needed",
       "Singletons only offer above a gap floor, log propensity 1, and stay out of policy comparison"
     ],
-    fail: "An empty eligible set is the common case and never an error: no offer, plain reply. The first limit is statistical. Roughly 720 offers across 8 weeks gives ±9pp per arm at 5 arms, which is enough to prune disasters and not enough to rank. The second limit is what replay can estimate at all, which is the value of an offer on the turn it was made. Long-run policy value stays out of reach, because budgets and fatigue windows let today's offer change tomorrow's context."
+    fail: "An empty eligible set is the common case and never an error: no offer, plain reply. The first limit is statistical. Roughly 720 offers across 8 weeks gives ±9pp per arm at 5 arms, which is enough to prune disasters and not enough to rank. The second limit is what replay can estimate at all, which is the value of an offer on the turn it was made. Long-run policy value stays out of reach, because budgets and fatigue windows let today's offer change tomorrow's context. Thompson sampling stays deferred until the log can falsify it, which takes 10,000 offers logged under one unchanged `gate_version` and a candidate policy that wins on a held-out replay. Until both land, uniform selection with propensity logging is the product decision rather than a placeholder for one."
   },
   GEN: {
     t: "Reply model",
@@ -476,11 +507,11 @@ var INFO = {
     impl: [
       "`chat/llm/generateAssistantReply.ts`: `ACTION_REGISTRY`, `normalizeReplyJson`, one repair retry, generic `lastResortFallback`",
       "Add `offer_unit_id` only to offer-compatible builders, defaulting to `\"none\"` and validated against the eligible set",
-      "`prompts/replies/sharedVoice.ts` is the single versioned voice spec, shared by chat, openers and card copy",
+      "`prompts/replies/sharedVoice.ts` is the single versioned voice spec, shared by chat, openers and card copy. At roughly 17KB it is also the only prefix long enough to earn the 90% cached-input discount current models give, while the classifier and extraction prompts sit under the 1,024-token minimum and never cache",
       "Capability dispatch is a classifier-recognized route rather than a tool call emitted by the model",
       "Reply-side grounding is the open asymmetry: openers are checked against their supplied rows while replies get shape validation only, and replies carry most of the outbound text. Run the same string-match check over the rows handed to the prompt"
     ],
-    fail: "A model outage still lands the turn, because each action has canned bubbles, and unusable JSON falls to `lastResortFallback` after one repair retry. A veto rate above 40% for two weeks means the unit copy is defective, and it should never be read as a learning signal."
+    fail: "A model outage still lands the turn, because each action has canned bubbles, and unusable JSON falls to `lastResortFallback` after one repair retry. A veto rate above 40% for two weeks means the unit copy is defective, and it should never be read as a learning signal. Cost sits in the output tokens, so caching trims the per-turn bill rather than transforming it: a mixed stack of small classifier, mid-tier reply and small extraction works out to roughly $0.008 a turn at 2026-08 prices, an estimate rather than a measurement."
   },
   OUT: {
     t: "Delivery",
@@ -529,7 +560,7 @@ var INFO = {
       "`chat_extractor` writes here. `memories.rationale` SELECT is revoked from `chat_reader`, granted per column from the start",
       "Union embedded `messages` chunks into recall beside `memories`, filtered on a `messages.sensitivity` column classified at ingestion whether or not extraction produces a fact"
     ],
-    fail: "Extractor and judge quality is the uncapped variable. The controls are the write gate and the 0.85 cap. Decay is not one of them: it lowers a hallucination's rank and never its candidacy, and at the spec's own values a wrong claim nobody repeats stays retrievable for 2.5 to 7.1 years. Retrieval is an exact per-user scan today, and the first-order risk of adding raw chunks to it is sensitive text surfacing, measured at 15 leaks unguarded against 1 behind the sensitivity filter."
+    fail: "Extractor and judge quality is the uncapped variable. The controls are the write gate and the 0.85 cap. Decay is not one of them: it lowers a hallucination's rank and never its candidacy, and at the spec's own values a wrong claim nobody repeats stays retrievable for 2.5 to 7.1 years. Retrieval is an exact per-user scan today, and the first-order risk of adding raw chunks to it is sensitive text surfacing, measured at 15 leaks unguarded against 1 behind the sensitivity filter. Both upgrades therefore wait on evidence rather than on appetite: the chunk union ships only once `messages.sensitivity` and the leak eval exist, and pgvector waits on a retrieval-miss rate measured against keyword, recency and captures, because every embedding row is new erasure surface a later deletion request has to reach."
   },
   GCAP: {
     t: "Goal captures (profile_goal_captures)",
@@ -558,7 +589,7 @@ var INFO = {
   DREAM: {
     t: "Dream, nightly consolidation",
     why: "The slow half of the write path. Nightly, per user: dedup, conflict resolution, decay, reflection into higher-order beliefs, and a gap report that becomes tomorrow's question. Reflection is the part that cannot be skipped, because without it multi-day memory collapses into repetition. The precedent is Park et al.'s reflection step, whose ablation moved agent TrueSkill from 26.88 to 29.89, and Letta's sleep-time compute. Nothing is mutated in place, so a bad night stays reversible.",
-    how: "It claims 25 users per tick at most and resumes on the next tick, so a mid-batch death costs nothing. It reads L2 plus the original source messages and never its own prior output. Decay recomputes retrievability from days since the last distinct user assertion rather than since last retrieval, because reinforcing on retrieval is a closed loop that makes popular memories self-reinforcing. Decay ranks and it does not prune: under the bounded multiplier the spec actually specifies it carries roughly 15 to 17% of ranking authority, and the retrievability threshold removed zero rows inside 180 days at every setting tested. What corrects a wrong belief is a contradiction that flips the pointer, and that works: pointer flips left zero stale servings where reads leaning on decay alone served 1,206 row-days of stale rows. A belief derived from other beliefs inherits the lowest confidence cap among its parents, so reflection cannot launder a weak source by routing it through a trusted one. Output is a new generation, promotion is a two-row pointer flip, and rollback is the same update reversed. Dropping an identity or emotional row, or shrinking a user's set by more than 30%, queues human review. It runs on the Batch API, since nobody is waiting on it.",
+    how: "It claims 25 users per tick at most and resumes on the next tick, so a mid-batch death costs nothing. It reads L2 plus the original source messages and never its own prior output. Decay recomputes retrievability from days since the last distinct user assertion rather than since last retrieval, because reinforcing on retrieval is a closed loop that makes popular memories self-reinforcing. Decay ranks and it does not prune: under the bounded multiplier the spec actually specifies it carries roughly 15 to 17% of ranking authority, and the retrievability threshold removed zero rows inside 180 days at every setting tested. What corrects a wrong belief is a contradiction that flips the pointer, and that works: pointer flips left zero stale servings where reads leaning on decay alone served 1,206 row-days of stale rows. A belief derived from other beliefs inherits the lowest confidence cap among its parents, so reflection cannot launder a weak source by routing it through a trusted one. Output is a new generation, promotion is a two-row pointer flip, and rollback is the same update reversed. Dropping an identity or emotional row, or shrinking a user's set by more than 30%, queues human review. It runs on the Batch API, since nobody is waiting on it. The fan-out shape is deliberate as well: bounded concurrency inside one long function rather than one function per user, since a function runs up to 800s on Fluid compute and bills active CPU, which makes the wait on a model call nearly free, and a per-user fan-out is the one workload here that could hit the 1,000 concurrent executions per 10 seconds per region burst limit.",
     impl: [
       "Runs as `memory_jobs`, with `conversation_state` and all of L3 revoked, so it cannot write L1 itself",
       "Idempotency `(user_id, ny_date, evidence_watermark)`, watermark as the ordered tuple `(created_at, id)`, claiming 25 per tick",
@@ -566,7 +597,7 @@ var INFO = {
       "Skips locked conversations via `tryClaimConversationLock`, honors `FREEZE_ROLLING_SUMMARY`, resolves the NY day with `nyDateString`",
       "Version a row only when its content changes, never a snapshot per run: 11 dead rows per user per 180 days against as many as 37,983"
     ],
-    fail: "Silent death is the risk, not loud death. A week of unnoticed cron failure is a week of invisibly rotted memory. The watermark plus missed-run alerting catch it, and reads fall back to the last good generation plus L1, so the morning turn never blocks. The parameters are the quieter risk: the 350M-review FSRS benchmark supports the curve shape and the ψ range, while the S₀ values are asserted rather than fitted, and nothing yet logs the label that would let them be fitted."
+    fail: "Silent death is the risk, not loud death. A week of unnoticed cron failure is a week of invisibly rotted memory. The watermark plus missed-run alerting catch it, and reads fall back to the last good generation plus L1, so the morning turn never blocks. The parameters are the quieter risk: the 350M-review FSRS benchmark supports the curve shape and the ψ range, while the S₀ values are asserted rather than fitted, and nothing yet logs the label that would let them be fitted. Fitting ψ per class is deferred on that same evidence: log the label first and tune afterwards, since a knob that moves time-to-threshold 2.8x against S₀'s 20x is not where the behavior lives."
   },
   MATCH: {
     t: "Matcher, batch pair generation",
@@ -578,7 +609,7 @@ var INFO = {
       "Gale-Shapley assignment over blended scores, before candidate rows land in `match_candidate_pairs`",
       "`excluded_pairs`, terminal candidates and active `proposed_matches` statuses keep declined and in-flight pairs out"
     ],
-    fail: "Thin pools break first. Fail-closed gender filters plus shrinkage can empty a run, and it degrades to fewer proposals rather than looser ones. Judge failure is a non-event, since layer two mirrors layer one. Learned ranking waits for outcome volume."
+    fail: "Thin pools break first. Fail-closed gender filters plus shrinkage can empty a run, and it degrades to fewer proposals rather than looser ones. Judge failure is a non-event, since layer two mirrors layer one. Learned ranking waits for outcome volume. Automating the assignment waits on its own trigger, which is founder review saturating at roughly hundreds of candidates per run, and until a run gets that big one person reading a shortlist is faster to correct than an assignment algorithm is."
   },
   GC: {
     t: "Introduction and group chat",
@@ -615,7 +646,7 @@ var INFO = {
       "Lint card copy for times, dates, addresses, phone numbers and today/yesterday, each of which silently degrades the card to text",
       "Detect an iMessage to SMS drop from delivery-service metadata and move that user to the web rung. Polls and cards do not exist on a green bubble and they fail without a signal"
     ],
-    fail: "Rung 3 breaks first, since nobody has confirmed that a TestFlight-installed extension launches an inbound card, and identity mismatches fail silently. Every rung falls back to the web session, and polls do not exist off iMessage."
+    fail: "Rung 3 breaks first, since nobody has confirmed that a TestFlight-installed extension launches an inbound card, and identity mismatches fail silently. That is also why it does not get built on a schedule: three conditions have to hold together, where vendor question V2 comes back as no custom Experiences, rungs 1 and 2 measure completion below target across at least 200 sessions, and the TestFlight hardware experiment actually launches a card. Every rung falls back to the web session, and polls do not exist off iMessage."
   },
   SEM: {
     t: "Semantic capture, a tap becomes a fact",
@@ -662,14 +693,14 @@ var INFO = {
       "The reactive weekly batch lags 24h or more so outcome windows close, and proactive lags 72h for STOP",
       "One table serves both lanes, where `kind` is the only branch and there is no second nudge ledger",
       "Add claim-lease and gate-version columns in the same migration, so worker death releases rows and IPS replay never crosses rule changes. Key the insert on the logical decision, since worker death after SELECT stranded 9,933 rows and a re-run minted 5,260 duplicate draws in the fuzz, and a sweep has to fail any row left open past its lease",
-      "Graduating off uniform selection takes a win on a held-out split rather than the log the candidate was fit on: same-log fit and eval overstated lift 11.2x in the near-tie regime and declared victory in 99% of runs. Keep a permanent epsilon floor afterwards so the log never goes blind"
+      "Graduating off uniform selection takes 10,000 offers logged on one unchanged gate version and a win on a held-out split rather than on the log the candidate was fit on: same-log fit and eval overstated lift 11.2x in the near-tie regime and declared victory in 99% of runs. Keep a permanent epsilon floor afterwards so the log never goes blind"
     ],
     fail: "Volume is trivial at roughly 720 offers across eight weeks. The real risk is silent invalidation: change the gate and older propensities describe a different eligible set, which is why the replay window is pinned to a gate version rather than to a row count. Turn-time fatigue reads are the only hot query."
   },
   DB: {
     t: "Postgres substrate (Supabase)",
     why: "Every rule this platform leans on should be enforced by the database or by a type: chat never writes L3, only a portal tap sets confidence 1.0, one worker per conversation. A rule that someone has to remember is a rule that breaks on a Friday deploy.",
-    how: "One Postgres carries conversation and messages, profile and facts, matching, sessions and nudges, the decision ledger, and job bookkeeping. All server access goes through the Supabase Data API on a single cached service-role client (`getSupabaseAdminClient`), so there is no app-side pool. PostgREST owns pooling, no `pg`, Prisma or Drizzle dependency exists, and the only `postgres://` URLs are e2e test assertions. RLS is enabled across the chain with no permissive policy anywhere, so browser roles are denied and the service role bypasses. Concurrency is row-level rather than advisory: `tryClaimConversationLock` is one compound-WHERE UPDATE, and message leases claim with `FOR UPDATE SKIP LOCKED` in `claim_inbound_message_batch`, backed by a per-minute recovery sweep. Erasure and supersession are separate operations with separate machinery. Supersession is epistemics: `invalid_at`, `superseded_by`, a pointer flip, and nothing leaves the table. Erasure answers a deletion request or a closed account, and it is a real DELETE cascade out of the live tables including any embeddings, since a soft-deleted vector stays reconstructible inside an HNSW index. A tombstone is not erasure.",
+    how: "One Postgres carries conversation and messages, profile and facts, matching, sessions and nudges, the decision ledger, and job bookkeeping. All server access goes through the Supabase Data API on a single cached service-role client (`getSupabaseAdminClient`), so there is no app-side pool. PostgREST owns pooling, no `pg`, Prisma or Drizzle dependency exists, and the only `postgres://` URLs are e2e test assertions. That is the whole database load-balancing story, since the Data API sidesteps app-side connection pools entirely and a serverless fan-out cannot exhaust a pool the application never holds. RLS is enabled across the chain with no permissive policy anywhere, so browser roles are denied and the service role bypasses. Concurrency is row-level rather than advisory: `tryClaimConversationLock` is one compound-WHERE UPDATE, and message leases claim with `FOR UPDATE SKIP LOCKED` in `claim_inbound_message_batch`, backed by a per-minute recovery sweep. Erasure and supersession are separate operations with separate machinery. Supersession is epistemics: `invalid_at`, `superseded_by`, a pointer flip, and nothing leaves the table. Erasure answers a deletion request or a closed account, and it is a real DELETE cascade out of the live tables including any embeddings, since a soft-deleted vector stays reconstructible inside an HNSW index. A tombstone is not erasure.",
     impl: [
       "Chain `0000_helpers` through `0064_drop_orphaned_legacy_tables`, 65 files, applied by hand and never through `supabase db reset`",
       "The write gate is five roles (`portal_writer`, `chat_extractor`, `memory_jobs`, `chat_reader`, `portal_resolver`), against one shared key today",
@@ -677,7 +708,7 @@ var INFO = {
       "SECURITY DEFINER RPCs pin `search_path`, revoke from public, anon and authenticated, and grant execute to the service role only",
       "`send_intents` carries exactly-once effect where the provider exposes no idempotency key: `intent_key` unique per lane, status pending, inflight, sent or failed, plus `provider_message_id` and `attempts`. It closes the 10s gap between the route's 300s ceiling and the 310s lock"
     ],
-    fail: "The chain does not replay from empty, because `proposed_matches` and `participant_sms_opt_outs` exist only in production, which means there is no reproducible database. That, plus one shared service key, leaves the write gate enforced by nothing."
+    fail: "The chain does not replay from empty, because `proposed_matches` and `participant_sms_opt_outs` exist only in production, which means there is no reproducible database. That, plus one shared service key, leaves the write gate enforced by nothing. Throughput is not on the list of things that break: a single node handles roughly 10,000 single-row inserts a second, orders of magnitude above the 200 writes a second that 100,000 users would generate. The prepared swaps wait on named triggers, where queued turn processing fires on observed webhook redelivery duplicates or an ack p99 over 1s sustained for a week, and a read replica fires only when admin and analytics reads measurably degrade the hot path. Partitioning is triggered by a table outgrowing server RAM rather than by any row count, so tens of millions of evidence rows is not by itself a reason to reach for it."
   }
 };
 
