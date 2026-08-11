@@ -150,7 +150,7 @@ ul.plain > li:first-child{border-top:0; padding-top:0}
 <section>
 <div class="col">
   <h2><span class="num">02</span> platform layout</h2>
-  <p>Solid boxes are running in production today. Dashed boxes are designed and not yet built.</p>
+  <p>Solid boxes have a working core in production. Dashed boxes have no code behind them yet. Several solid boxes also carry behaviour that is only designed, so the panel under each box is the place that says exactly what is built.</p>
 </div>
 
 <div class="diagram">
@@ -180,7 +180,9 @@ flowchart TB
   end
   OUT --> L1
   OUT -->|extraction, one turn behind| L2
-  MINI --> SEM --> GCAP
+  OUT -->|open offer resolved in thread| SEM
+  MINI -->|poll vote, card or web tap| SEM
+  SEM --> GCAP
   PORTAL --> L3
 
   subgraph JOBS["offline and event-triggered jobs"]
@@ -218,7 +220,7 @@ flowchart TB
   classDef planned stroke-dasharray:4 3;
   class DREAM,PRO,UD,SEM,VIS,REF,GC,GCAP planned
 </pre>
-<p class="dlegend">solid = live today &nbsp;/&nbsp; dashed = designed, not yet built</p>
+<p class="dlegend">solid = live core &nbsp;/&nbsp; dashed = no code yet &nbsp;/&nbsp; every panel states what is built</p>
 </div>
 
 <div class="col">
@@ -273,7 +275,8 @@ flowchart TB
         <li><span class="rlabel">Rung D &middot; web fallback</span> The same session at a signed-token URL for everyone else, with the cookie minted on tap and no login, sent as its own bubble.</li>
       </ul>
     </li>
-    <li><strong>Card copy rules,</strong> for rung C. The card is the sole part of its message and never falls back to SMS. Its image renders only once the recipient has replied at least once, so the caption and subcaption have to carry the message on their own. Times, dates or addresses in the copy silently downgrade the whole card to plain text.</li>
+    <li><strong>Card copy and update rules,</strong> for rung C. The card is the sole part of its message and never falls back to SMS. Its image renders only once the recipient has replied at least once, so the caption and subcaption have to carry the message on their own. Times, dates or addresses in the copy silently downgrade the whole card to plain text. Updates coalesce latest-wins: one update in flight per card, one pending slot holding only the newest intent, and a superseded intent gets dropped instead of queued. Simulated against five taps in three seconds, that takes the median staleness a user sees from 19.8 seconds to 5.4 and conflicts from 14.6 to zero, and a reconciliation pass after a burst of 409s confirms the delivered card matches the last intent.</li>
+    <li><strong>Consent is rechecked at every transmit boundary,</strong> including the ones that do not look like sends. Rechecking per bubble already works, and in the session fuzzer it correctly blocked 11,772 bubbles queued after a stop word. The leak was elsewhere: 9,115 of the 9,353 post-stop sends went out through an ungated card-update retry. A queued update and a retry after a 409 are both transmissions, so both recheck.</li>
     <li><strong>Writeback.</strong> Every answer lands in the same goal-capture store through the same ratchet, tagged <code>capture_channel=session</code>. Same-day dedup against chat units stops two systems asking the same question twice. Completion gets narrated back into the thread. Structured answers never touch an LLM: poll votes map by option id, card and web taps post one validated payload behind a server-issued attempt and generation guard, and only free text takes the extraction path.</li>
   </ol>
 </div>
@@ -284,7 +287,9 @@ flowchart TB
   <h2><span class="num">05</span> the channel</h2>
   <ul class="plain">
     <li><strong>Line health is the real constraint.</strong> Keep new conversations under about 50 per line per 24h and avoid volume spikes against that line's own baseline. Per-pair throughput is 30 messages a minute. Every proactive send is gated on the line's <code>health_status</code> and <code>reputation</code>, fed by delivery, failure and number-status webhooks.</li>
+    <li><strong>The per-pair ceiling has room to spare.</strong> Across 4,000 simulated pair-days of organic dialog nothing came closer than 27 messages a minute, and the reason is structural: a two-second debounce plus model latency caps the reactive lane near 11 turns a minute. Only constructed storms, like a card redrawn 45 times, breach the cap.</li>
     <li><strong>Sending without <code>from</code>.</strong> The newer endpoint load-balances across lines, reuses chats and fails over off flagged lines. Adopt it once the line-identity question is settled: store the returned chat id and treat the phone number as derived.</li>
+    <li><strong>Exactly-once has to be built on our side.</strong> Linq and its peers expose no idempotency key, so a <code>send_intents</code> table carries the guarantee: a deterministic <code>intent_key</code> unique per lane, a status of pending, inflight, sent or failed, the provider message id and an attempt count. The duplicate window is measured rather than theoretical, since the conversation lock runs 310 seconds against a route that gives up at 300, which is long enough for a redelivered webhook to send the same turn twice.</li>
     <li><strong>Humanization that is live today.</strong> Typing indicators, read receipts, multi-bubble pacing, voice memos, automatic contact-card share. The line only needs a typing refresh every 60s, and the current code re-sends every 7s, which is over-eager but harmless. Each bubble is its own send, because consecutive text parts in one message get rejected.</li>
     <li><strong>Documented, but the repo never calls it.</strong> Outbound tapbacks, standalone emoji bubbles, message editing (five edits within 15 minutes, for fixing a typo instead of resending), and screen effects held back for match reveals. Stickers can be received and not sent.</li>
     <li><strong>Media.</strong> Pre-upload shared assets once for a permanent attachment id, up to 100MB, and reuse them across recipients. Rating decks ship this way.</li>
@@ -298,7 +303,11 @@ flowchart TB
   <h2><span class="num">06</span> memory and overnight jobs</h2>
   <ul class="plain">
     <li><strong>Two-phase writes, one gate.</strong> In-turn extraction writes evidence one settled turn behind, which is the fast path. The nightly dream job consolidates: dedup, conflict resolution, decay, reflection into higher-order beliefs, and the per-user gap report. L2 confidence caps at 0.85, only a portal action ever writes 1.0, and the web portal alone writes L3. Write authority is designed as Postgres grants, and the five-role GRANT migration is the load-bearing piece that has not been built. Until it lands, one shared service key leaves the gate as convention.</li>
-    <li><strong>Job discipline.</strong> Claim-based worklists of 25 per tick that resume after a death, idempotency keyed per user-day, consolidated output written as versioned rows behind a pointer flip, alerting on missed runs, and a degraded read path of last-good version plus L1, so a stale dream never blocks the morning's first turn.</li>
+    <li><strong>Decay ranks, and contradiction is what corrects.</strong> The retention curve is a bounded multiplier on retrieval score, so at the spec's own settings it holds roughly 15 to 17 percent of ranking authority, and across 180 simulated days it removed no row from retrieval at any setting tested. A wrong fact that nothing contradicts stays reachable for years. What actually repairs memory is a newer fact superseding the old row and the pointer flipping overnight, which served zero stale rows where reading through decay alone left 1,206 row-days of them. The defenses against a wrong fact are the corroboration gate, portal supremacy and contradiction.</li>
+    <li><strong>Only one decay parameter earns an argument.</strong> The exponent looks like the tuning knob and is nearly inert, because the factor is re-pinned per exponent to hold retention at 0.90 after one stability unit. Sweeping the exponent across its whole range moves time-to-threshold 2.8x, while raising initial stability from 3 days to 60 moves it 20x, linearly. Initial stability per fact class is the number to get right.</li>
+    <li><strong>Behavioural corrections get their own store.</strong> "Stop asking me that", "one question at a time" and "never bring up my ex" are instructions about conduct, and filing them as facts makes them compete with facts for retrieval and lose. They belong in a small procedural table that binds the reply prompt directly. That is a different mechanism from the family mutes the gate enforces, and it is the memory failure most often reported in the wild against comparable products.</li>
+    <li><strong>Recall reads raw message chunks, behind a sensitivity guard.</strong> An extracted fact loses the wording that made it usable, so retrieval unions embedded message chunks with the fact rows. The same union widens what can surface: an A/B of the naive version against a guarded one produced 15 leaks of sensitive text against 1. The guard is a <code>sensitivity</code> column on messages, classified at ingestion whether or not extraction produces a fact, and the union does not ship before the guard does.</li>
+    <li><strong>Job discipline.</strong> Claim-based worklists of 25 per tick that resume after a death, idempotency keyed per user-day, consolidated output written as versioned rows behind a pointer flip, alerting on missed runs, and a degraded read path of last-good version plus L1, so a stale dream never blocks the morning's first turn. A version is written only when a row actually changes. Snapshotting the live set on every run instead is the difference between 11 dead rows per user over 180 days and as many as 37,983.</li>
     <li><strong>Proactive openers get grounded before they send.</strong> Every memory reference has to match a stored fact supplied to the model, or the day is skipped. Near-duplicate openers regenerate once, then skip. Unanswered openers back off for three days and then freeze until the user texts. A live conversation always beats a queued opener.</li>
   </ul>
 </div>
@@ -323,7 +332,7 @@ flowchart TB
   <ul class="plain">
     <li><strong>The line pool caps onboarding.</strong> At roughly 50 new conversations per line per day, lines scale linearly with the new-user rate, so 1,000 signups a day needs about 20 warm lines. Provisioning, warming and health become an ops runbook. Sends without <code>from</code> make the pool elastic without code changes.</li>
     <li><strong>Serverless crons are the first infrastructure swap.</strong> Claim-based crons on Vercel are right at current scale. Past roughly 10,000 users, which is an estimate and not a measured ceiling, the dream, proactive and matcher jobs outgrow their tick windows and move to a durable job runner with step-level retry and replay. The claim-pattern worklists are already shaped for that move, so it is a runtime swap rather than a redesign.</li>
-    <li><strong>Per-conversation locks should hold well past current scale,</strong> with the estimated break point somewhere around 100,000 conversations, untested. Beyond that, lock contention and webhook fan-in move to a queue per conversation, which stays contained because the conversation lock is already the single serialization point. The memory canon settles the other half of this: ack the webhook in under a second and run the turn in a queued worker, since redelivery during a slow synchronous turn duplicates turns at any scale.</li>
+    <li><strong>Per-conversation locks should hold well past current scale,</strong> with the estimated break point somewhere around 100,000 conversations, untested. Beyond that, lock contention and webhook fan-in move to a queue per conversation, which stays contained because the conversation lock is already the single serialization point. How the webhook is acknowledged is the other half of this, and it is unsettled rather than scale-triggered, so it sits in the open decisions below.</li>
     <li><strong>Model tiering is configuration.</strong> Splitting classifier, reply and judge lets each seat move to a cheaper or stronger model on its own. The dream job is specified for the Batch API, since nobody waits on it, which keeps consolidation off the interactive price list by design. No batch job runs yet.</li>
     <li><strong>Observability is a launch requirement.</strong> Per-turn correlation ids across webhook, classifier, reply and sends; LLM latency and cost per turn; delivery-failure rates per line; the weekly guardrail report. A conversation you cannot replay is a bug you cannot fix.</li>
   </ul>
@@ -335,6 +344,8 @@ flowchart TB
   <h2><span class="num">09</span> what the design protects against</h2>
   <ul class="plain">
     <li><strong>Split-brain writes.</strong> If any surface writes long-term memory directly, facts fork and no reply can be explained afterwards. One write path, to be enforced at the database-role level. The GRANT migration is a launch requirement, and today this is application convention.</li>
+    <li><strong>A send after someone asks to stop.</strong> The per-bubble consent check works. The sends that escape it come from the machinery around the bubble, the retries and the queued card updates, which is why the check belongs at every transmit boundary. Revocation itself is matched in deterministic code before any model runs, and a classifier output may only add a veto and never authorize a send.</li>
+    <li><strong>Decisions that never finish.</strong> A worker that dies after the draw leaves an offer with a logged probability and no outcome, which quietly poisons every later replay of that log. Every decision reaches a terminal status of shown, stripped or <code>infra_failed</code>, and a recovery sweep closes the ones nobody closed.</li>
     <li><strong>Silent overnight failure.</strong> Nobody waits on a nightly cron, so its death stays invisible while memory quality rots. Watermarks, missed-run alerts and degraded reads exist for exactly this.</li>
     <li><strong>The completeness loop.</strong> Match quality is bounded by profile completeness, asking is the only lever, and asking is also the fastest way to get muted. Instrumented weekly: fields missing per user, ask-to-answer rate, mute and opt-out rate. Rewards count answered questions and never conversation length.</li>
   </ul>
@@ -343,26 +354,58 @@ flowchart TB
 
 <section>
 <div class="col">
-  <h2><span class="num">10</span> open decisions and build items</h2>
-  <p>What a pre-launch review flags today. Three questions need an answer before the work around them can land.</p>
+  <h2><span class="num">10</span> what the evidence says</h2>
+  <p>Four parts of this design were simulated and four were read back against the primary literature. What follows tests the design's logic and arithmetic. It is not a test of the production code, and none of it was measured on live users.</p>
+
+  <h3>Four seeded simulations</h3>
+  <ul class="plain">
+    <li><strong>Offline replay, against closed-form ground truth.</strong> The estimator does what the design assumes: it recovers the value of a policy that was never deployed, with bias under 0.05 of a percentage point at scale and none of it distinguishable from noise. The same run found two process bugs. Dropping validator-stripped rows from the replay biases the estimate 4.7 points, and it does so against exactly the strongest units, while keeping those rows at reward zero removes the bias. Fitting and evaluating a candidate policy on the same log overstates its lift elevenfold when the units are close together, and a held-out split cuts that to 0.6 points.</li>
+    <li><strong>Channel limits, 30 days of discrete events.</strong> Organic dialog never breached the 30-messages-per-60-seconds pair cap in 4,000 simulated pair-days, peaking at 27. Card updates were the finding worth acting on: coalescing latest-wins takes the median staleness a user sees from 19.8 seconds to 5.4 and conflicts to zero, against a 71% collision rate for concurrent writers.</li>
+    <li><strong>Memory decay, 180 days at the spec's own values.</strong> Decay removed nothing from retrieval at any setting tested, and holds only 15 to 17 percent of ranking authority. Contradiction is what corrected memory: pointer flips served zero stale rows where decay-only reads left 1,206 row-days of them. That is why the decay language on this page describes ranking rather than forgetting.</li>
+    <li><strong>Session fuzzing, 100,000 event orderings.</strong> Against five invariants, 19.9 percent of adversarial orderings broke at least one as the design was first specified. The worst hole was consent: card-update retries skipped the recheck and carried 9,115 of the 9,353 sends that went out after a stop word. Seven named rules take the violation counts to approximately zero on a re-run, and the only survivor is the inherent 120ms gap between checking consent and putting bytes on the wire.</li>
+  </ul>
+
+  <h3>Four lenses on the literature</h3>
+  <ul class="plain">
+    <li><strong>Selection.</strong> Logging a uniform draw and replaying it offline is the Li et al. WSDM 2011 setup, and the strip bug above is the failure Agarwal et al. name in the Decision Service paper (2016): logging the outcome at the end of the pipeline instead of the action at the decision point. The graduation gate takes the held-out or lower-confidence-bound form that Thomas et al. (2015) argue for, because a policy scored on the log it was fitted to will always declare victory.</li>
+    <li><strong>Memory.</strong> The retention curve is FSRS-6's, validated on a public benchmark of roughly 350 million reviews, which supports the shape and the parameter range while our own stability values stay asserted until we log enough to fit them. The overnight reflection pass has a real precedent in Park et al. (UIST 2023), whose ablation shows reflection carrying the result.</li>
+    <li><strong>Compliance.</strong> The FCC's revocation rule fixes the words a sender has to honor and puts the burden of proof on the sender, which is why revocation is matched by deterministic code before any classifier sees the turn, and why a classifier can only add a veto on top.</li>
+    <li><strong>Structured output.</strong> A strict schema buys well-formed answers and nothing more. Models of this class still emit an action 20 to 39 percent of the time when none of the available actions applies, so the deterministic validator at delivery stays the real guard on whether an offer ships.</li>
+  </ul>
+
+  <p class="deck" style="margin-top:26px">scripts, seeds and result files: design/system-sims/ &middot; every figure above is reproducible from a fixed seed</p>
+</div>
+</section>
+
+<section>
+<div class="col">
+  <h2><span class="num">11</span> open decisions and build items</h2>
+  <p>What a pre-launch review and the audit above leave open. Six questions need an answer before the work around them can land.</p>
 
   <h3>Decisions</h3>
   <ol class="route">
     <li><strong>Disclosure covers only the proactive lane.</strong> NY GBL Art. 47 requires disclosure wherever the AI converses, and the live reactive lane has no disclosure mechanism at all. The shape of the fix: a <code>users.ai_disclosure_shown_at</code> column, a deterministic pre-send injector on both lanes, cadence set by counsel, and an eval fixture asserting that no first outbound ships without it.</li>
     <li><strong>Line identity against sends without <code>from</code>.</strong> Adopting provider line-balancing contradicts the live send path, which pins every outbound to the conversation's stored <code>provider_phone</code>. Dropping that pin could silently change the number a user sees mid-relationship, though conversations stay keyed to the user regardless. Settle it by pinning <code>chat_id</code>, deriving the phone, and defining what happens when a line dies.</li>
     <li><strong>Migration 0065 has two claimants,</strong> the memory bundle and the units bundle. Renumber before either ships.</li>
+    <li><strong>What the provider counts as a new conversation.</strong> The 50-per-line-per-24h ceiling is the whole line-sizing model, and it reads two ways: first ever contact with a phone number on that line, or any thread re-opened after a dormant stretch. Once dormant users are in the pool the two readings size it very differently. This is a question for the Linq rep and it belongs in the same email as the Experiences question.</li>
+    <li><strong>L3 correction questions claim a lane that does not exist.</strong> The memory design says a question that corrects a permanent field outranks engagement openers, so no budget can starve it. The proactive gate has no priority class in it, only a uniform draw under a tier budget. Build the lane into the queue or drop the claim.</li>
+    <li><strong>Ingestion is synchronous and the memory canon says it cannot be.</strong> The route runs the whole turn inside the request, against a provider that retries after ten seconds, and the canon treats acknowledging in under a second with the turn queued behind it as a channel contract. Redelivery during a slow turn duplicates that turn at any volume, so this is not a scale-triggered swap. Settle whether layered message-id dedup already covers it, or queue ingestion.</li>
   </ol>
 
   <h3>Build items</h3>
   <ul class="plain">
     <li><strong>Nothing is watching.</strong> One alert sink with three alarms on day one: a <code>handoff_required</code> row created, since a frozen crisis conversation currently pages nobody; any cron missed or failed; inbound-processing backlog over threshold.</li>
     <li><strong>Nothing can be switched off.</strong> A <code>feature_flags</code> table read by the gate, the proactive gate and every cron entrypoint, so units, openers or the dream job can be killed in seconds without a deploy.</li>
-    <li><strong>Nothing is deleted.</strong> The privacy page promises erasure and no erasure code exists. A <code>deleteUserAccount</code> cascade plus per-table retention limits, starting with message payloads and media URLs, is a legal priority.</li>
+    <li><strong>Nothing is deleted.</strong> The privacy page promises erasure and no erasure code exists. Erasure and supersession are two different operations and only one of them is designed. Superseding a fact writes a new version and flips a pointer, which is what keeps a reply explainable afterwards, while erasure has to be a hard cascade out of the live tables, embeddings included, since a soft-deleted vector can still be reconstructed and a tombstone is not deletion under California's rules. A <code>deleteUserAccount</code> cascade plus per-table retention limits, starting with message payloads and media URLs, is a legal priority.</li>
+    <li><strong>The session link is a bearer credential.</strong> A signed link mints a 24-hour session at the tier that owns permanent profile data, so a forwarded link is an account takeover. Sensitive views need a shorter session, a re-verification step before anything permanent is shown or edited, and revocation when a new link is minted.</li>
+    <li><strong>The channel lies about who is on the other end.</strong> An iOS auto-reply satisfies every test for an answer and can enter memory as something the user said. An iMessage block produces no failure event at all, so reachability has to decay on silence instead of waiting for a webhook. Forwarded and quoted text passes the verbatim-span check while being someone else's words. A thread that falls back from iMessage to SMS loses polls and cards without announcing it. Each one needs a detector and a stated rule.</li>
+    <li><strong>Nobody is watching the room.</strong> A participant added to an intro group mid-conversation is a privacy leak to a third party, and today it is only an analytics event. Concurrent proposals are capped per run rather than per user, so two runs can double up on the same person. The 72-hour hold on the 1:1 engine refreshes while the group stays active, which lets a successful intro hold the engine down indefinitely, and that exit condition has never been named.</li>
+    <li><strong>Age and welfare have no path.</strong> The date-of-birth field catches an honest minor and not a lying one, so the usable signals are behavioural, and a hit should hold the account for human review rather than silently drop a message. Separately, the reactive lane needs a session-length ceiling that closes a three-in-the-morning spiral gently and follows up in the morning, which is a different mechanism from a rate limit.</li>
     <li><strong>Cross-user surfaces are unguarded.</strong> Group-thread inbound skips the safety classifier, so run it there, queue any hit for an operator, and add a 24h post-intro check-in. All stored user text is untrusted and must never reach another user's prompt or thread without delimiting or an allowlist. Intro copy is generated from structured fields only.</li>
     <li><strong>No per-user ceilings.</strong> A daily spend counter with a deterministic degrade path (cheaper model, no tools, no opener), a daily cap on capability tools declined in voice, and session links whose capture writes are single-use and rate-limited. The link itself has to stay replayable, because carrier and iMessage bots prefetch the URL before the human taps, so the guard belongs on the payload rather than the URL.</li>
   </ul>
 
-  <p class="deck" style="margin-top:26px">also tracked: onboarding funnel spec &middot; DOB and 18+ check with number-recycling re-identification &middot; media PII rules &middot; admin bypass hardening and an audit table &middot; A2P/10DLC registration &middot; per-conversation channel capabilities as a gate input &middot; secrets inventory and role-JWT rotation &middot; a rehearsed restore with stated recovery targets</p>
+  <p class="deck" style="margin-top:26px">also tracked: onboarding funnel spec &middot; mid-flow abandonment resume and expiry rules &middot; DOB and 18+ check with number-recycling re-identification &middot; an unknown number claiming an existing account &middot; what a turn does with inbound media &middot; non-English and emoji-only input &middot; media PII rules &middot; admin bypass hardening and an audit table &middot; A2P/10DLC registration &middot; per-conversation channel capabilities as a gate input &middot; secrets inventory and role-JWT rotation &middot; a rehearsed restore with stated recovery targets</p>
 </div>
 </section>
 
@@ -374,6 +417,349 @@ flowchart TB
   </div>
 </div>
 </div>
+
+<script>
+var INFO = {
+  SMS: {
+    t: "Linq channel (iMessage/SMS)",
+    why: "One provider carries both iMessage and SMS, so there is no second channel stack, and identity stays keyed to the user rather than to a line. The webhook is treated as an untrusted source that can deliver twice and out of order. That assumption is what makes duplicates and reordering harmless, not any retry logic.",
+    how: "Inbound, `verifyLinqWebhookSignature` recomputes HMAC-SHA256 over `${timestamp}.${rawBody}`, compares with `timingSafeEqual`, and rejects timestamps outside ±300s. Dedup is layered: a unique `provider_message_id` first, then a check for an identical normalized body at the same `occurred_at`. History is read in `occurred_at` order, so world time defines the turn. The route never acks early; the whole turn runs inside the request. Outbound, an established conversation's stored `providerThreadId` targets `POST /v3/chats/{chat_id}/messages`, whose payload carries no `from`.",
+    impl: [
+      "`webhooks/verify-linq-webhook-signature.ts`: HMAC over `${timestamp}.${rawBody}`, ±300s window, `timingSafeEqual`",
+      "Switch first contact to `POST /v3/messages` without `from`, and keep persisting the returned `chat_id`",
+      "Subscribe `message.delivered/read/failed` and `phone_number.status_updated`; the `linq_delivery_events` inbox (0055) already stores callbacks",
+      "Add a per-line throughput ledger. No `health_status` read exists outside `features/admin/linq-admin.ts`"
+    ],
+    fail: "Line reputation gives out before the code does. A burst of new conversations flips a line to AT_RISK and sends degrade quietly, and failover depends on the no-`from` send. Under load the per-pair cap starts rejecting bubbles mid-reply, though the reactive lane cannot reach that load on its own: the debounce plus one model call holds it near 11 turns a minute."
+  },
+  TP: {
+    t: "Deterministic guards",
+    why: "Anything decidable without a model gets decided in code, and every one of those decisions fails closed. Safety, consent and concurrency become properties of the code path instead of instructions in a prompt. A model that never gets asked cannot be talked out of the rule.",
+    how: "The ordering is the contract: trailing debounce, conversation lock, inbound claim and settle, a deterministic revocation matcher, offboarding and safety gate, match-phase hold, then the classifier. `awaitInboundQuietWindow` (2s quiet window, 12s ceiling, 500ms poll) collapses a burst into one turn before any lock is taken. `acquireConversationLock` then holds 310s, deliberately longer than the route's `maxDuration` of 300, so a second worker cannot steal a live turn. Consent is rechecked at the end rather than the start: `assertOutboundSmsAllowed` runs immediately before every bubble and denies on user status, conversation status, a pending STOP, `participant_sms_opt_outs`, phone bans, and on its own read failure. Revocation is decided in code before the model sees the turn: lowercased, punctuation stripped, matched exactly or as a leading token against the §64.1200(a)(10) set of stop, quit, end, revoke, opt out, cancel and unsubscribe plus the CTIA additions. The classifier covers what that misses through a `revocation_requested` field that is monotone, so a model-derived input can withhold a send and can never authorize one. The same stage has to run on group-chat inbound, where a typed STOP is unhandled today.",
+    impl: [
+      "`chat/sms/outboundSmsPolicy.ts`: `assertOutboundSmsAllowed` throws, and every deny path carries a named reason",
+      "`orchestrator/conversationLock.ts` sets `CONVERSATION_LOCK_DURATION_MS = 310_000` against the route's `maxDuration = 300`",
+      "`turn/inboundDebounce.ts` and `turn/inboundSettle.ts`; env overrides clamp to a 10s window, 20s total",
+      "Each rule is a pure function over a fetched state struct, which gives one eval fixture per rule",
+      "Quiet hours fail closed over every machine-initiated send, including match blurbs and intro group messages, which have no window today. Resolve the zone from `users.timezone`, then portal ZIP or state, then an area-code presumption, and deny to the next window when all three are unknown. FL, OK, CT, MD and WA end at 8pm"
+    ],
+    fail: "Failing closed means an outage looks like silence rather than misbehavior. That is the right trade, but it needs alerting, or a dead conversation stays invisible. Lock contention degrades to a skipped turn, and `inbound-message-recovery` picks it back up."
+  },
+  CL: {
+    t: "Turn classifier",
+    why: "One small-model JSON call produces the turn's shared description: intent, need, mode, emotional intensity, spam. Every layer downstream reads that same object, so the system holds a single opinion about what the user just said. Classifying separately per consumer would let safety, selection and memory quietly disagree.",
+    how: "`TurnClassification` [live] carries 13 intents plus free-text `subintent`, `productFaqTopic`, `emotionalIntensity`, `userNeed`, `mode` and `recommendedMode` across nine conversation modes, three should-* flags, `spamLevel`, `isProfileAnswer`, a tri-state `isQuestionOnly`, `mentionsExistingPerson`, `confidence` and `reason`. Deterministic short-circuits run first (spam scoring, product FAQ, boundary and out-of-scope matchers), and `fallbackClassification` returns without any LLM call. Two fields are still missing: `topic`, the content namespace, and `disengaging`. Revocation gets a field of its own rather than riding on `disengaging`, because leaving a conversation and withdrawing consent are different events with different consequences. Farewell detection today is twelve English stop terms and phrases in `detectOffboardingIntent`, which is thinner than the standard the law sets: a revocation counts if it was made in any reasonable manner and the sender carries the burden of proof, so \"para\" or \"basta\" has to reach the classifier instead of dying against a fixed list. Distress stays deliberately non-blocking in `applySafetyGate`.",
+    impl: [
+      "`chat/llm/classifyTurn.ts` with `prompts/classifyTurnPrompt.ts`, running `createJsonChatCompletion` on `openAiFastModel()`",
+      "Add `topic`, `disengaging` and a monotone `revocation_requested` to `TurnClassification` in `chat/types.ts`; drift tests tolerate additions",
+      "Draw `topic` from the 11 `areaKey` values in `chat/sessions/goalCatalog.ts`, plus `none`",
+      "`isQuestionOnly` is tri-state, where `null` means the model had no opinion. Never coerce it to false"
+    ],
+    fail: "A wrong classification costs one turn's posture and never costs safety, because the safety gate runs ahead of it and the send-time policy check ignores it. The one field that reaches delivery is `revocation_requested`, and it only ever subtracts: a classifier output can withhold a send and can never be the reason one goes out. A model outage falls back to a deterministic classification and a generic posture."
+  },
+  AS: {
+    t: "Action selector and skill gate",
+    why: "Posture and eligibility belong to code. A deterministic tree picks the response posture, a pure gate builds the eligible offer set, and a uniform draw picks one of them. At this scale a learned selector has not been earned, but a propensity-logged uniform draw produces logs that any future policy can be replayed against.",
+    how: "`selectAssistantAction` is a pure tree over user and conversation status, safety gate, spam level and classification, returning one of 15 `AssistantAction` values with hard exits first. The units Gate sits immediately after `classifyTurn`, runs zero LLM calls, and fails closed. The eligible set is awake arms (8 at most) minus hard vetoes (safety fired, `disengaging`, distress for probe and rate families, re-entry inside 7 days, `matchPhaseHold`, family mutes, plans with `allowQuestion:false`, an offer already open), intersected with budgets (one a day, three a week, `unit_freq_multiplier`; the reactive and proactive lanes each carry their own daily cap, so a high-tier user's real ceiling is two asks a day and the design states that combined figure once), a 14-day per-user fatigue window, and nonzero topical relevance. Every window is rolling rather than calendar-day, and the open-offer veto is evaluated across both lanes over the same rolling 24 hours the resolver reads: an offer sent at 23:50 and an opener at 00:10 are twenty minutes apart, and a calendar budget sees two different days. `gap = W(area) × (1 − completeness)` is computed in-turn from captures already loaded. A uniform draw follows, and the set, the choice, the propensity `1/|A_t|` and the gate features all go to `unit_decisions`. That row is written at the draw, the only moment the eligible set exists, and it carries a terminal status a later stage has to close.",
+    impl: [
+      "`orchestrator/selectAssistantAction.ts` [live]. Gate and Select are new modules at the same seam",
+      "Units migration (drafted as 0065, number contested): `unit_decisions` (kind, status, eligible_set jsonb, propensity, outcome) plus `users.unit_family_mutes` and `unit_freq_multiplier`",
+      "Index `(user_id, unit_ref, created_at desc)` serves turn-time fatigue, so no separate cooldown store is needed",
+      "Singletons only offer above a gap floor, log propensity 1, and stay out of policy comparison"
+    ],
+    fail: "An empty eligible set is the common case and never an error: no offer, plain reply. The first limit is statistical. Roughly 720 offers across 8 weeks gives ±9pp per arm at 5 arms, which is enough to prune disasters and not enough to rank. The second limit is what replay can estimate at all, which is the value of an offer on the turn it was made. Long-run policy value stays out of reach, because budgets and fatigue windows let today's offer change tomorrow's context."
+  },
+  GEN: {
+    t: "Reply model",
+    why: "One JSON-mode completion writes the reply and, at most, names an offer. There is no tool-calling framework and none is needed, because the model's only structured decision is `offer_unit_id: id | \"none\"`, and `\"none\"` is a legitimate answer. A tool loop would put back the nondeterminism the gate exists to remove. Offering `\"none\"` does not by itself stop a spurious offer: function-calling benchmarks still measure 20 to 39% spurious call rates with a no-call option present. The enum buys well-formed output, and the deterministic check at delivery is what buys judgement.",
+    how: "`generateAssistantReply` dispatches the selected action through `ACTION_REGISTRY` to one of eight prompt builders in `prompts/replies/`, each with its own temperature, over `createJsonChatCompletion`. The call asks for a strict `json_schema` rather than free JSON mode: one flat object, `reply_bubbles` as an array of strings and `offer_unit_id` as an enum over the sorted eligible ids plus `none`, with `additionalProperties` false and no nesting, `anyOf` or `$ref`, since engine failures cluster on those features. Incomplete and refusal-shaped responses are branched on before anything is parsed, and one validate-and-retry precedes falling closed to a plain reply with no offer. The OpenAI integration accepts no tools. Several actions never reach the model at all: spam grounding, error recovery and do-not-respond return canned bubbles, while safety and offboarding replies are produced upstream. `normalizeReplyJson` rebuilds the reply from the model's bubbles, enforces the bubble-count ceiling and the no-question rule on resolving turns, and is where `offer_unit_id` gets checked against the eligible set. An id outside that set drops to `\"none\"`. The model only ever sees the unit's one-line description, never its body.",
+    impl: [
+      "`chat/llm/generateAssistantReply.ts`: `ACTION_REGISTRY`, `normalizeReplyJson`, one repair retry, generic `lastResortFallback`",
+      "Add `offer_unit_id` only to offer-compatible builders, defaulting to `\"none\"` and validated against the eligible set",
+      "`prompts/replies/sharedVoice.ts` is the single versioned voice spec, shared by chat, openers and card copy",
+      "Capability dispatch is a classifier-recognized route rather than a tool call emitted by the model",
+      "Reply-side grounding is the open asymmetry: openers are checked against their supplied rows while replies get shape validation only, and replies carry most of the outbound text. Run the same string-match check over the rows handed to the prompt"
+    ],
+    fail: "A model outage still lands the turn, because each action has canned bubbles, and unusable JSON falls to `lastResortFallback` after one repair retry. A veto rate above 40% for two weeks means the unit copy is defective, and it should never be read as a learning signal."
+  },
+  OUT: {
+    t: "Delivery",
+    why: "Composition and transmission are separate problems. The model writes bubbles; delivery works out how those become messages on a channel that rejects consecutive text parts, and it checks the world once more before anything becomes irreversible. A last deterministic pass beats trusting the model's own sense of when a conversation has ended.",
+    how: "Every bubble is its own send at 300ms spacing (`DEFAULT_BUBBLE_SEND_DELAY_MS`), because consecutive text parts in one message are rejected, and the returned `chat_id` is persisted as `providerThreadId` for reuse. Typing fires once the lock is held, re-sustains every 7s, and aborts just before each send. The outbound policy is re-evaluated ahead of every provider write on the conversation, meaning bubbles, card creates, card updates and queued retries, so a STOP landing mid-reply stops the rest of it. Scoping that check to bubbles alone is what the fuzz punished: the per-bubble recheck correctly blocked 11,772 post-STOP bubbles, while 9,115 of the 9,353 post-STOP sends that did get out went through the ungated card-update retry path. Each write also passes through a `send_intents` row, which is where exactly-once effect comes from on a provider that exposes no idempotency key. A deterministic validator runs last and strips the offer if the reply resolves or closes the conversation, or if budget was consumed mid-flight. A stripped offer stays in the decision log as a reward-0 outcome, since dropping it filters the log on something that happened after the draw: in replay that biased greedy IPS by 4.7pp and it penalized the strongest arms. The fatigue clock may still skip a strip, because that is policy state. Unit copy rides the verbatim `appendedSessionQuestionBubble` hatch, built to survive `postProcessReply` bubble repair.",
+    impl: [
+      "Pin the strip predicate to one named pure function: `resolve_conversation`, `answerOnly`, or detected offboarding",
+      "Outbound tapbacks are unbuilt. Inbound `reaction_type` is parsed, but no outbound reaction call exists",
+      "Media reuse needs `POST /v3/attachments`. Today `attachment_id` is only a type in `lib/linq-api.ts`",
+      "Goal captures go through `applyGoalCaptures` and the units migration's atomic ratchet, `capture_channel` tagged, confidence ≤0.85. The term evidence row stays reserved for L2"
+    ],
+    fail: "Pacing gives out first under the per-pair send cap, since a five-bubble reply plus a tapback is six sends. Organic dialog does not get there on its own: 4,000 simulated pair-days peaked at 27 messages per 60 seconds against a cap of 30, and only constructed storms breach it. Degrade by coalescing bubbles and never by dropping them. Failed sends surface through `linq_delivery_events`, and nothing retries blind."
+  },
+  VIS: {
+    t: "Capability skills",
+    why: "A skincare read or a calorie estimate happens only when the user asks for it, and it carries no engagement objective. Because the user asked, there is no budget, no cooldown and no arm, which puts these entirely outside the learning loop. Making them offerable would turn a useful moment into a nudge.",
+    how: "Inbound media plus an intent recognized in `classifyTurn` routes to a capability handler inside the reply path. It is the same JSON-mode call with a dispatch field rather than a tool call. The result gets narrated in voice, two bubbles and one concrete tip instead of a report card, and lands exactly one source-tagged goal capture through the same ratchet as every other capture, confidence ≤0.85. Targeting follows stated interest and never a gender default. None of this exists yet: the OpenAI integration's message content is a plain string and the repo makes no vision call. Each tool gets a one-page spec before it is built, after units 1 through 4.",
+    impl: [
+      "Extend `integrations/openai/chat-completions.ts` with image content parts, since `content` is a plain string today",
+      "New inbound route beside `classifyTurn` intents; results reuse `applyGoalCaptures` with a capability `capture_channel`",
+      "Read the inbound message's stored `media_urls`. The repo has no `attachment_id` upload path",
+      "Default capability-derived rows to a high `sensitivity_level`, a column that exists as of 0011"
+    ],
+    fail: "These are sensitive by construction, since a skincare read is a face photo and a calorie estimate is body data. Cost scales with photos sent rather than with user count, so a single heavy user is the first budget surprise."
+  },
+  L1: {
+    t: "L1, conversation state",
+    why: "Per-conversation working state, slots plus a rolling summary, carried on the conversation row instead of being re-derived every turn. It is written to stand on its own: if every long-term job dies overnight, the morning's first reply still knows who this is and where the thread stopped. Quality degrades and availability does not.",
+    how: "L1 sits above an ephemeral L0, the last 16 messages cached in Redis for 24h, and never replaces it. The turn worker writes L1 after the reply is sent, then enqueues extraction. The extraction consumer regenerates the rolling summary from source messages rather than from its own previous output, which is what hardens hedges into facts. Every write is compare-and-set on `state_version`, and the retry has to re-read and merge, because resubmitting the pre-conflict payload still drops the other writer's field. Writers exist outside the conversation lock, so the guard is not optional. Slots are written by deterministic code, and the model authors only the summary text.",
+    impl: [
+      "`public.conversation_state` (0004): `slots jsonb`, `rolling_summary`, `state_version`, PK `conversation_id`",
+      "No writer sets `state_version` today. Build compare-and-set plus a re-read-and-merge retry helper",
+      "Regenerate from source messages, and drop `previous_rolling_summary` from `updateRollingSummaryPrompt.ts`",
+      "L0 underneath: `DEFAULT_RECENT_MESSAGE_LIMIT = 16` in `buildContextPacket.ts`, Redis key `chat:recent`, 24h TTL"
+    ],
+    fail: "The lock now outlives the worker at 310s against 300s, so the live race is out-of-band writers: the portal completion path rewrites slots without the lock. The version guard turns that loss into a retry, and regenerating from source catches the drift."
+  },
+  L2: {
+    t: "L2, long-term evidence",
+    why: "The long-term store is shaped as evidence rather than as facts. Every claim carries the user's own words, the world time it was true, and a confidence the chat path can never push past 0.85. Production today does the opposite: paraphrase becomes fact, and each repeat adds 0.05 confidence.",
+    how: "The extraction consumer is the sole writer, running one settled turn behind and idempotent per message id. Each proposed claim is novelty-filtered, then judged into ADD, CORROBORATE, SUPERSEDE, NOOP or REJECT. The extractor has to return the quote as text, and the gate verifies it by substring search against the source message before the row is written, storing the offsets it resolved to. Taking offsets straight from the model would make the check vacuous, since any two numbers land on some substring. Reflection output and capability results have no verbatim span to check, so they are written as a declared `derived` class that inherits the lowest confidence cap among its sources rather than being quietly exempted from the quote rule. Corroboration is a composite-PK row per distinct message, gated on a new calendar day in the user's timezone, so replays and same-text repeats earn nothing. Nothing is ever deleted: a dead belief gets `invalid_at` plus either `superseded_by` or `invalidation_reason`, ordered by world time rather than ingestion time. Goal captures land beside L2 in `profile_goal_captures`, ratcheted and `capture_channel` tagged, which is the one named amendment to the single-writer rule. Behavioural corrections are a different thing again: \"stop asking me that\" or \"never bring up my ex\" is an instruction rather than a claim, so it belongs in a small procedural store that binds the reply prompt instead of retrieval. That store is named in the memory canon and is unbuilt.",
+    impl: [
+      "Live tables `memories` (0008), `profile_facts` (0006), `profile_goal_captures` (0011). Add `valid_from` and `invalid_at` world-time columns",
+      "Corroboration row PK `(memory_id, message_id)`, FK to an inbound-only `messages` index, with a `counted` flag gating scoring",
+      "The units migration replaces `upsertCapture`'s bare upsert in `profile-goal-captures.repository.ts` with the atomic ratchet plus `capture_channel`",
+      "`chat_extractor` writes here. `memories.rationale` SELECT is revoked from `chat_reader`, granted per column from the start",
+      "Union embedded `messages` chunks into recall beside `memories`, filtered on a `messages.sensitivity` column classified at ingestion whether or not extraction produces a fact"
+    ],
+    fail: "Extractor and judge quality is the uncapped variable. The controls are the write gate and the 0.85 cap. Decay is not one of them: it lowers a hallucination's rank and never its candidacy, and at the spec's own values a wrong claim nobody repeats stays retrievable for 2.5 to 7.1 years. Retrieval is an exact per-user scan today, and the first-order risk of adding raw chunks to it is sensitive text surfacing, measured at 15 leaks unguarded against 1 behind the sensitivity filter."
+  },
+  GCAP: {
+    t: "Goal captures (profile_goal_captures)",
+    why: "A tap, a poll vote and a photo read all have to become profile data, and none of them has a sentence to quote. Routing them through the extraction consumer would either break the quote rule or force a fake quote, so they land in their own table beside L2 instead. That keeps the single-writer rule over evidence literally true and makes this table the one named amendment to it.",
+    how: "Every surface ends at the same ratcheted upsert: the poll-vote resolver, card and web taps, the in-chat `resolveUnitOutcome` path, and capability results. `capture_channel` records which surface it came from, confidence is capped at 0.85 like any other chat-grade write, and a same-day key dedup runs across surfaces so answering the same question on a card and then in text earns one capture. The ratchet is what makes the write order-independent: a later write can raise confidence or replace a value with a fresher one, and it can never quietly lower what a stronger surface already established. Nothing here reaches L3, and a portal answer still outranks anything in this table.",
+    impl: [
+      "`profile_goal_captures` is live as of 0011. The units bundle adds `capture_channel` and replaces `upsertCapture`'s bare upsert in `profile-goal-captures.repository.ts` with the atomic ratchet",
+      "Reads join L2 at retrieval time, so a capture and a quoted claim about the same area are ranked together",
+      "Keep the term evidence row for L2's own stores. Anything written through `applyGoalCaptures` is a goal capture, which is what the diagram's separate box means",
+      "Unknown payloads log as unmatched and are never guessed. The weekly unmatched count is the vocabulary-drift alarm"
+    ],
+    fail: "The ratchet does not exist yet, so today a late low-confidence write can overwrite a better one and nothing records that it happened. After that the failure is vocabulary drift: edit a unit after its cards ship and in-flight answers stop resolving, which shows up as unmatched payloads rather than as wrong data."
+  },
+  L3: {
+    t: "L3, permanent profile",
+    why: "This is the absolute-trust tier: details, preferences, dealbreakers, name. It is portal-only because hard filters act irreversibly, and a candidate filtered out on an unconfirmed claim never gets surfaced again. Making chat structurally unable to reach L3 beats guarding the write in application code, which is what production does today and still leaks.",
+    how: "L3 is unreachable from the turn pipeline by permission rather than by convention. `chat_extractor` has every L3 table revoked, plus `UPDATE` on `users`, so today's name write becomes a permission error instead of something a reviewer has to catch. Only facts feeding hard filters escalate: chat writes evidence flagged `l3_pending` with an `l3_target` and files a prospective question, and the agent sends the portal link on a later low-stakes turn. The user's tap resolves it in one transaction, where a matching value goes to confidence 1.0 and a different value invalidates the evidence row as `contradicted_by_l3`. Emotional context that never touches matching stays at chat grade. Hard filters read L3 columns only and never decay them.",
+    impl: [
+      "`user_profile_details`, `user_profile_preferences` and the `users` name columns: `portal_writer` writes, admin is an audited exception, and `portal_resolver` alone writes `confidence = 1.0`",
+      "Revoking `UPDATE users` from `chat_extractor` kills the fill-only name write in `mergeProfileFactsIntoUserProfile.ts`",
+      "An LLM-filled blank still 409s the portal at `app/api/profile/route.ts` with \"Name can only be set once\"",
+      "`prospective_questions` [not built]: partial unique index per open target, `attempts <= 3` CHECK, expiry sweep, `ask_after` delay"
+    ],
+    fail: "If the portal loop stalls, L3 goes stale and filters over-restrict, so matches block with named missing fields instead of matching wrongly. Whether an L3 correction question can pre-empt an engagement opener inside the proactive budget is still an open decision: the memory canon asks for it, Gate-P has no priority class, and until one exists a busy budget can leave a wrong hard filter standing for months."
+  },
+  DREAM: {
+    t: "Dream, nightly consolidation",
+    why: "The slow half of the write path. Nightly, per user: dedup, conflict resolution, decay, reflection into higher-order beliefs, and a gap report that becomes tomorrow's question. Reflection is the part that cannot be skipped, because without it multi-day memory collapses into repetition. The precedent is Park et al.'s reflection step, whose ablation moved agent TrueSkill from 26.88 to 29.89, and Letta's sleep-time compute. Nothing is mutated in place, so a bad night stays reversible.",
+    how: "It claims 25 users per tick at most and resumes on the next tick, so a mid-batch death costs nothing. It reads L2 plus the original source messages and never its own prior output. Decay recomputes retrievability from days since the last distinct user assertion rather than since last retrieval, because reinforcing on retrieval is a closed loop that makes popular memories self-reinforcing. Decay ranks and it does not prune: under the bounded multiplier the spec actually specifies it carries roughly 15 to 17% of ranking authority, and the retrievability threshold removed zero rows inside 180 days at every setting tested. What corrects a wrong belief is a contradiction that flips the pointer, and that works: pointer flips left zero stale servings where reads leaning on decay alone served 1,206 row-days of stale rows. A belief derived from other beliefs inherits the lowest confidence cap among its parents, so reflection cannot launder a weak source by routing it through a trusted one. Output is a new generation, promotion is a two-row pointer flip, and rollback is the same update reversed. Dropping an identity or emotional row, or shrinking a user's set by more than 30%, queues human review. It runs on the Batch API, since nobody is waiting on it.",
+    impl: [
+      "Runs as `memory_jobs`, with `conversation_state` and all of L3 revoked, so it cannot write L1 itself",
+      "Idempotency `(user_id, ny_date, evidence_watermark)`, watermark as the ordered tuple `(created_at, id)`, claiming 25 per tick",
+      "Decay `R(t)=(1+F·t/S)^(−ψ)` with `F=0.9^(−1/ψ)−1`. ψ and S₀: values .20/365, preferences .35/60, logistics .50/3, identity ∞. S₀ is the knob that moves behavior, close to linear from 3 to 60, while sweeping ψ from 0.5 to 2.0 moves time-to-threshold only 2.8x",
+      "Skips locked conversations via `tryClaimConversationLock`, honors `FREEZE_ROLLING_SUMMARY`, resolves the NY day with `nyDateString`",
+      "Version a row only when its content changes, never a snapshot per run: 11 dead rows per user per 180 days against as many as 37,983"
+    ],
+    fail: "Silent death is the risk, not loud death. A week of unnoticed cron failure is a week of invisibly rotted memory. The watermark plus missed-run alerting catch it, and reads fall back to the last good generation plus L1, so the morning turn never blocks. The parameters are the quieter risk: the 350M-review FSRS benchmark supports the curve shape and the ψ range, while the S₀ values are asserted rather than fitted, and nothing yet logs the label that would let them be fitted."
+  },
+  MATCH: {
+    t: "Matcher, batch pair generation",
+    why: "A batch matcher rather than a swipe feed: the agent proposes and users respond. Hard filters read portal-written L3 only, so a hallucinated fact can never exclude someone. Deterministic scoring carries the whole population and one LLM judgement runs on a shortlist. At this scale there is no outcome volume to train a ranker on.",
+    how: "Eligible users load once, then every unskipped pair runs `evaluatePairHardFilters` across same-gender, gender preference, age and eight dealbreaker attributes. Gender preference fails closed on missing data, while age and attributes fail closed only when flagged as dealbreakers. Survivors get a deterministic subdomain score shrunk toward 0.5 by confidence (coverage × reliability), so thinly evidenced pairs cannot outrank well evidenced ones. The top-25 shortlist gets the LLM BFF test, which reads only gated safe-facts summaries and falls back silently to the deterministic score on failure, and the two blend 0.6 to 0.4. A stable-matching pass, designed but not built, then caps each user at one proposal per run, and founder review promotes candidates one at a time. Per run is the wrong unit for that cap, since the founder can fire two runs a minute apart: the limit belongs on open proposals per user, held in state and rechecked at promotion.",
+    impl: [
+      "`generate-pairs.ts` (`SCORING_VERSION` `matchmaking_v4`) with `bff-test.ts`, founder-triggered via `POST /api/admin/matches/run`, no cron",
+      "Seven hard-filter codes currently conflate absent data with real incompatibility. Split them to build the gap report",
+      "Gale-Shapley assignment over blended scores, before candidate rows land in `match_candidate_pairs`",
+      "`excluded_pairs`, terminal candidates and active `proposed_matches` statuses keep declined and in-flight pairs out"
+    ],
+    fail: "Thin pools break first. Fail-closed gender filters plus shrinkage can empty a run, and it degrades to fewer proposals rather than looser ones. Judge failure is a non-event, since layer two mirrors layer one. Learned ranking waits for outcome volume."
+  },
+  GC: {
+    t: "Introduction and group chat",
+    why: "The introduction is the product. Nobody meets anyone without two independent yeses on a blurb, asked one side at a time, so a decline is never disclosed to the other person. The blurb is model-written text about one person shown to another, so it gets the grounding check the openers get, against the same L2 and L3 rows it was built from, and its subject sees it before it goes anywhere. That buys consent and accuracy in one step. What gets delivered is a real iMessage group the pair keeps, rather than a match screen or an inbox they have to visit.",
+    how: "The second yes flips the match to `mutual_yes` inside one RPC, which is the only thing allowed to declare mutuality, and it refuses a response on a card that was never dispatched. A single-row claim then guarantees one group per match: create the chat with the intro as its first message, send the safety line as a second send since consecutive text parts are rejected, and persist both with the audience attached. The safety send marks the row active. Both sends are machine-initiated, so they belong inside the same quiet-hours window as every other outbound, which today they are not. Inbound group messages only stamp activity, and that activity holds the 1:1 session engine down for 72 hours. The roster is state rather than an analytics signal: a participant added mid-intro exposes one user's blurb to a stranger, so Mavis pauses or exits and says why, and a participant leaving is a transition the outcome row has to carry. The agent then goes quiet, since nothing re-enters and no code path removes it.",
+    impl: [
+      "`createGroupChatForMutualYes` plus a `match_group_chats` unique-per-match claim, per-stage idempotency keys, two provider retries",
+      "Group creation requires a `from` line, so every intro pins one and spends new-conversation budget",
+      "Nothing writes status closed or paused, so the 72h silence hold is the only way an ending gets inferred, and a healthy group refreshes that hold forever. Name the exit condition",
+      "Intro copy is a fixed two-line template plus a fixed safety line, where gender only orders the names"
+    ],
+    fail: "Provider failure breaks first: the row lands failed with no half-sent intro, and retry is safe. Because nothing writes closed, an ended intro and a quiet one look identical. A pair whose group never gets created has no fallback path at all."
+  },
+  REF: {
+    t: "Post-intro reflection",
+    why: "This is the only place the matcher finds out whether it was right. Two classes of signal are kept apart deliberately: what the pair did, which the thread reports, and what each person thought, which only they can say. A star rating inside the group would collect the polite answer, and the honest one arrives later, alone.",
+    how: "Stored group messages give the observable half: first user message, per-person counts derived from sender ids, longest silence, and a participant leaving. Those roll into one outcome row per intro, owned by matchmaking and never by memory. The feedback ask then fires in each person's own 1:1 thread as an ordinary gated unit, and `matchPhaseHold` already vetoes units while a group has been active inside 72 hours, so it cannot land mid-intro. Their typed answer is inbound user text, so it reaches L2 only through the normal extraction consumer, verbatim, capped at 0.85. It stays separate from the dream job, because an observed outcome has no quote to gate.",
+    impl: [
+      "One outcome row per proposed match: activity vector, close reason, source. It needs a new name, since `match_outcomes` was dropped",
+      "The ask ships as a `probe_*`-style unit, logged in `unit_decisions` like any other offer",
+      "Reuse `matchDeclinePreference.ts` signal keys (`physical_type`, `location`, `values`, `dealbreaker`) for post-intro extraction",
+      "Three consumers: scorer priors by confidence band, preference beliefs, and the next check-in"
+    ],
+    fail: "Sparsity bites first. A dozen intros cannot move a prior, so outcomes get reported rather than fitted until volume arrives. Silence stays ambiguous, because a pair who moved to their own thread looks exactly like a dead one, and only the ask separates them."
+  },
+  MINI: {
+    t: "Sessions surface, the delivery ladder",
+    why: "The sessions surface is a ladder rather than a single platform bet. Rung 1 needs no iOS work at all, and each rung above it costs more and depends on something unproven. All four deliver the same session content. Committing to the extension first would park every session behind a hardware assumption nobody has tested.",
+    how: "Rung 1 uses Linq's native poll endpoints, one poll per rated item, with the question as a preceding text bubble since polls carry no title. Polls are iMessage-only, can never be a chat's first message, and their options are immutable once added. Rung 2 sends `message.action` with experience, action and params, which renders inside Linq's own iMessage app, and `GET /v3/experiences` is authoritative. Rung 3 is an `imessage_app` part: the sole part of its message, never SMS, with the image rendering only in established chats, so caption and subcaption have to carry the meaning. Progress redraws through Update App Card, one writer, a new message id per update, 409 until the targeted card is delivered. One writer means one update in flight per card plus a single pending slot holding only the newest intent, where a superseded intent is dropped instead of queued. Against replaying updates in order under five taps in three seconds, that moved staleness at p50 from 19.8s to 5.4s, message-id churn from 5 to 2.6 and conflicts from 14.6 to zero, and a reconciliation pass after a 409 storm confirms the delivered card matches the latest intent. Every update re-runs the outbound consent check, because a card write is a provider write like any bubble. Rung 4 is the same session as a web page, and rungs 3 and 4 share one signed token.",
+    impl: [
+      "Rung 1 needs no iOS work. Subscribe poll-vote webhooks on the existing Linq inbound route",
+      "Adopt no-`from` sends for first contact. 1:1 turns already persist the returned chat id into `conversations.provider_thread_id`",
+      "Update App Card mutates `url`, `layout` and `fallback_text`. `interactive` is not inherited, so re-send it every update",
+      "Lint card copy for times, dates, addresses, phone numbers and today/yesterday, each of which silently degrades the card to text",
+      "Detect an iMessage to SMS drop from delivery-service metadata and move that user to the web rung. Polls and cards do not exist on a green bubble and they fail without a signal"
+    ],
+    fail: "Rung 3 breaks first, since nobody has confirmed that a TestFlight-installed extension launches an inbound card, and identity mismatches fail silently. Every rung falls back to the web session, and polls do not exist off iMessage."
+  },
+  SEM: {
+    t: "Semantic capture, a tap becomes a fact",
+    why: "A tap has to become a profile fact carrying the same provenance as a sentence. So each surface gets a thin parser and all of them converge on one ratcheted write. A separate capture path per surface would fork the profile and start asking the same person the same question twice.",
+    how: "A poll vote arrives as a webhook carrying an option id, and a stored map from poll message id to session, item and option outcome resolves it with no NLP, with the poll's own tally re-read as authoritative. Card and web taps post one structured payload to one endpoint, authed by the portal cookie and checked against the server-issued attempt and generation, which is the guard already live in the pairwise-taste route, so stale or forged answers get rejected instead of parsed. Free text inside a session goes to the normal extraction consumer. Chat answers like \"first one\", \"B\" or a tapback resolve in `resolveUnitOutcome` ahead of echo suppression. Every path ends at the same ratcheted upsert into `profile_goal_captures`, channel tagged, confidence ≤0.85.",
+    impl: [
+      "`resolveUnitOutcome` runs before `partitionEchoInboundMessages`. Pass open-offer inbound ids through the existing `protectedMessageIds` set",
+      "Tapback to item mapping is live: `normalizeLinqWebhook` yields `reactedToMessageId` and `partIndex`, as `attractionReactionCapture` already uses",
+      "Structured captures land in `profile_goal_captures` rather than L2, which is the named amendment to the single-writer rule",
+      "`capture_channel` and the atomic ratchet arrive with the planned units bundle. Today's upsert is unguarded"
+    ],
+    fail: "Vocabulary drift breaks it first. Edit a unit after its cards ship and in-flight answers stop mapping, at which point they log as unmatched and never get guessed. Re-reading a tally per vote is the first rate cost, so batch per poll."
+  },
+  PORTAL: {
+    t: "Web portal, the only L3 writer",
+    why: "The portal is the only place a permanent fact can be written. Sensitive and hard-filter data sit behind a real session rather than a transcript, because chat output is inference, capped at 0.85 and decaying. Chat writing truth is the live bug this replaces, where an extracted name locks a user out of their own.",
+    how: "`issuePortalLink` mints a 32-byte base64url token and stores only its SHA-256, through `replace_user_access_link_token`, an RPC that takes a per user, purpose and entry-point advisory lock while revoking older live tokens, so two resends cannot cancel each other. `GET /p/<token>` checks the hash, `revoked_at` and `expires_at` at 24h, and is deliberately not single-use, because iMessage and carrier bots prefetch the URL before the human taps, which makes `used_at` a record rather than a gate. It then mints an HS256 `inyo_session` cookie, httpOnly, sameSite lax, 24h, and redirects to `/profile`. That token is a bearer credential, so a forwarded message hands someone else a 24h session at the only tier that writes permanent facts. Reissuing already revokes the live token; what is still missing is a shorter window on sensitive views and a check of the last four digits of the phone before L3 is shown or edited.",
+    impl: [
+      "`src/features/auth/preauth-token.ts` and `app/p/[token]/route.ts`, with rows in `user_access_link_tokens`, hashed and scoped by purpose and entry point",
+      "`readSession` guards every `/api/profile/*` handler, using the `inyo_session` cookie, jose HS256, signing secret ≥32 chars",
+      "Roles are not real yet. No GRANT migration exists and every write uses `getSupabaseAdminClient`",
+      "A portal answer resolves pending evidence: confidence to 1.0 with `confirmed_by='portal'`, or invalidation as `contradicted_by_l3`"
+    ],
+    fail: "Expiry bites first, since a 24h token that dies before the tap lands on `/profile-link-expired` and needs a fresh send. Until Postgres grants exist, sole-L3-writer is a convention that one bad import breaks."
+  },
+  PRO: {
+    t: "Proactive lane (hourly)",
+    why: "An opener is a unit offer with no reply to ride on. It uses the same gate, the same propensity log and the same guardrails, which keeps one learning loop across both lanes. It reuses the retired daily nudge's mechanism without its mandate: fixed calendar nudges are gone, and grounded personalized openers replace them.",
+    how: "An hourly tick runs two passes. The plan pass runs Gate-P, a pure function over a fetched state struct covering opt-in, no `matchPhaseHold`, no `disengaging` inside 72h, line health via `health_status` and `reputation` under 50 new conversations per line per 24h, tier budget, and a backoff ladder where unanswered becomes eligible in 3 days and twice unanswered freezes until the user texts. Then comes a uniform draw over unfatigued templates, one LLM personalization call against the L1 summary, the last 3 to 4 messages and top L2 rows, a grounding validator requiring every memory reference to string-match a supplied row, and a lexical near-duplicate check. Either failure regenerates once, then skips. Queue `scheduled_for` inside 11:00 to 20:00 NY. The send pass claims due rows, re-gates, re-runs the grounding check because the dream job can invalidate the cited row overnight, and marks `suppressed` when the reactive lane wins.",
+    impl: [
+      "Hourly Vercel cron on the `run-match-delivery` shape: bearer-secret auth, maxDuration 300, claim limit 25",
+      "Queue rows are `unit_decisions` with `kind='proactive'`, and delivery-truth status semantics follow `session_nudges` (0046)",
+      "NY-only v1 via `nyDateString` and `nyDayDiff` in `sessionNudgeCadence.ts`. `users.timezone` exists (0001) but is never written",
+      "Blocking prerequisite: NY GBL Art. 47 disclosure, since no disclosure code exists in the repo today. A deterministic pre-send injector stamps `users.ai_disclosure_shown_at`, discloses on the first outbound of each recipient-local day and again three hours into a still-active exchange, and the inbound side needs a truthful scripted answer to \"are you an AI\""
+    ],
+    fail: "Gate-P's line-health inputs have no store yet, with no line-state table and no `phone_number.status_updated` subscription. Beyond that the plan-time LLM call breaks first, where a hallucinated memory or a near duplicate skips the day, and skipping is the successful outcome. One decision stays open: whether a due L3 correction question can pre-empt the engagement draw inside the same budget, which the memory canon asks for and Gate-P has no priority class to deliver."
+  },
+  UD: {
+    t: "Decision log (unit_decisions)",
+    why: "One append-only table does three jobs that usually take three systems: frequency ledger, experiment substrate, and regression corpus. Because every decision carries its eligible set and an exact propensity, the log is the experiment. There is no arm-versus-arm traffic split and no separate counters that can drift from what actually got sent.",
+    how: "Columns per the units migration: `user_id`, `unit_ref`, `kind` as reactive or proactive, `status` as offered, sent, suppressed or failed, `eligible_set` jsonb, `propensity`, `outcome`, `capture_id`, `scheduled_for`, `sent_at`, timestamps. Budgets and the 14-day fatigue window are range queries rather than cached counters, served by `(user_id, unit_ref, created_at desc)`, while Gate-P's backoff and outstanding-opener reads use `(user_id, kind, created_at desc)`. One opener per user per day is a constraint: a stored NY date column plus a unique partial index, following `session_nudges` and its `sent_on`. Uniform selection writes propensity `1/|A|`, so weekly IPS replay can estimate candidate policies offline, with SNIPS as the default estimator for the 1.35 to 1.45x variance reduction it costs nothing to take. Every row also closes on a terminal outcome that replay reads rather than on delivery status alone: `shown` when the bubble landed, `stripped` when VOICE or the delivery validator removed the offer, `infra_failed` for worker death or a rate cap. Replay counts shown and stripped and drops only the infrastructure failures, since those are independent of the arm, and 52.2% of decision rows in the fuzz carried a propensity for an offer the user never saw. A stripped offer is a reward-0 outcome and still updates the estimator, while the fatigue clock may skip it, because that is policy state. Singletons log propensity 1 and stay out of lift claims entirely: there is nothing to compare against in a one-arm context, and a 25% singleton share overstates deployed lift by 1.33x.",
+    impl: [
+      "A single units-bundle migration, number pending the renumber ruling, with RLS deny-all per the repo's `backend_only` policy shape (0040/0046)",
+      "The reactive weekly batch lags 24h or more so outcome windows close, and proactive lags 72h for STOP",
+      "One table serves both lanes, where `kind` is the only branch and there is no second nudge ledger",
+      "Add claim-lease and gate-version columns in the same migration, so worker death releases rows and IPS replay never crosses rule changes. Key the insert on the logical decision, since worker death after SELECT stranded 9,933 rows and a re-run minted 5,260 duplicate draws in the fuzz, and a sweep has to fail any row left open past its lease",
+      "Graduating off uniform selection takes a win on a held-out split rather than the log the candidate was fit on: same-log fit and eval overstated lift 11.2x in the near-tie regime and declared victory in 99% of runs. Keep a permanent epsilon floor afterwards so the log never goes blind"
+    ],
+    fail: "Volume is trivial at roughly 720 offers across eight weeks. The real risk is silent invalidation: change the gate and older propensities describe a different eligible set, which is why the replay window is pinned to a gate version rather than to a row count. Turn-time fatigue reads are the only hot query."
+  },
+  DB: {
+    t: "Postgres substrate (Supabase)",
+    why: "Every rule this platform leans on should be enforced by the database or by a type: chat never writes L3, only a portal tap sets confidence 1.0, one worker per conversation. A rule that someone has to remember is a rule that breaks on a Friday deploy.",
+    how: "One Postgres carries conversation and messages, profile and facts, matching, sessions and nudges, the decision ledger, and job bookkeeping. All server access goes through the Supabase Data API on a single cached service-role client (`getSupabaseAdminClient`), so there is no app-side pool. PostgREST owns pooling, no `pg`, Prisma or Drizzle dependency exists, and the only `postgres://` URLs are e2e test assertions. RLS is enabled across the chain with no permissive policy anywhere, so browser roles are denied and the service role bypasses. Concurrency is row-level rather than advisory: `tryClaimConversationLock` is one compound-WHERE UPDATE, and message leases claim with `FOR UPDATE SKIP LOCKED` in `claim_inbound_message_batch`, backed by a per-minute recovery sweep. Erasure and supersession are separate operations with separate machinery. Supersession is epistemics: `invalid_at`, `superseded_by`, a pointer flip, and nothing leaves the table. Erasure answers a deletion request or a closed account, and it is a real DELETE cascade out of the live tables including any embeddings, since a soft-deleted vector stays reconstructible inside an HNSW index. A tombstone is not erasure.",
+    impl: [
+      "Chain `0000_helpers` through `0064_drop_orphaned_legacy_tables`, 65 files, applied by hand and never through `supabase db reset`",
+      "The write gate is five roles (`portal_writer`, `chat_extractor`, `memory_jobs`, `chat_reader`, `portal_resolver`), against one shared key today",
+      "Roughly 140 named indexes, with claim queues on partial indexes like `match_delivery_slots_due_idx` where status is scheduled",
+      "SECURITY DEFINER RPCs pin `search_path`, revoke from public, anon and authenticated, and grant execute to the service role only",
+      "`send_intents` carries exactly-once effect where the provider exposes no idempotency key: `intent_key` unique per lane, status pending, inflight, sent or failed, plus `provider_message_id` and `attempts`. It closes the 10s gap between the route's 300s ceiling and the 310s lock"
+    ],
+    fail: "The chain does not replay from empty, because `proposed_matches` and `participant_sms_opt_outs` exist only in production, which means there is no reproducible database. That, plus one shared service key, leaves the write gate enforced by nothing."
+  }
+};
+
+
+(function(){
+  var GROUPS = [
+    ["surfaces", ["SMS", "MINI", "PORTAL"]],
+    ["turn", ["TP", "CL", "AS", "GEN", "OUT", "VIS"]],
+    ["memory", ["L1", "L2", "L3", "SEM"]],
+    ["jobs", ["DREAM", "MATCH", "GC", "REF", "PRO"]],
+    ["substrate", ["UD", "DB"]]
+  ];
+  var chipsEl = document.getElementById("chips");
+  var panel = document.getElementById("nodepanel");
+  if(!chipsEl || !panel) return;
+  var active = null;
+
+  function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+  function fmt(s){ return esc(s).replace(/`([^`]+)`/g, "<code>$1</code>"); }
+  function sec(label, body){ return '<div class="sec"><span class="seclabel">'+label+'</span>'+body+'</div>'; }
+  function chipLabel(t){ return String(t).split(" (")[0].split(", ")[0]; }
+
+  function show(key){
+    var d = INFO[key]; if(!d) return;
+    var items = (d.impl || []).map(function(x){ return "<li>"+fmt(x)+"</li>"; }).join("");
+    panel.innerHTML = '<h3>'+esc(d.t)+'</h3><span class="kicker">'+esc(key)+'</span>'
+      + sec("Why this shape", "<p>"+fmt(d.why)+"</p>")
+      + sec("How it works", "<p>"+fmt(d.how)+"</p>")
+      + sec("What building it involves", "<ul>"+items+"</ul>")
+      + sec("What breaks first", "<p>"+fmt(d.fail)+"</p>");
+    if(active){ active.classList.remove("active"); active.setAttribute("aria-pressed","false"); }
+    active = chipsEl.querySelector('[data-key="'+key+'"]');
+    if(active){ active.classList.add("active"); active.setAttribute("aria-pressed","true"); }
+    if(window.matchMedia && !window.matchMedia("(prefers-reduced-motion: reduce)").matches){
+      panel.scrollIntoView({block:"nearest", behavior:"smooth"});
+    }
+  }
+
+  GROUPS.forEach(function(g){
+    var lab = document.createElement("span");
+    lab.className = "chipgroup";
+    lab.textContent = g[0];
+    chipsEl.appendChild(lab);
+    g[1].forEach(function(k){
+      if(!INFO[k]) return;
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "chip";
+      b.textContent = chipLabel(INFO[k].t);
+      b.setAttribute("data-key", k);
+      b.setAttribute("aria-pressed", "false");
+      b.addEventListener("click", function(){ show(k); });
+      chipsEl.appendChild(b);
+    });
+  });
+
+  function bindNodes(){
+    var nodes = document.querySelectorAll(".diagram svg .node");
+    if(!nodes.length) return false;
+    Array.prototype.forEach.call(nodes, function(n){
+      if(n.getAttribute("data-bound")) return;
+      var m = (n.id||"").match(/flowchart-([A-Za-z0-9]+)-/) || (n.id||"").match(/^([A-Za-z0-9]+)/);
+      var key = m && m[1];
+      if(key && INFO[key]){
+        n.setAttribute("data-bound","1");
+        n.style.cursor = "pointer";
+        var title = document.createElementNS("http://www.w3.org/2000/svg","title");
+        title.textContent = INFO[key].t;
+        n.appendChild(title);
+        n.addEventListener("click", function(){ show(key); });
+      }
+    });
+    return true;
+  }
+  var tries = 0;
+  var t = setInterval(function(){ tries++; if(bindNodes() || tries > 40) clearInterval(t); }, 250);
+  var dia = document.querySelector(".diagram");
+  if(dia && window.MutationObserver){
+    new MutationObserver(function(){ bindNodes(); }).observe(dia, {childList:true, subtree:true});
+  }
+})();
+</script>
 
 <script>
 var INFO = {
